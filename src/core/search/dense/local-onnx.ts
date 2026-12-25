@@ -28,7 +28,8 @@ import {
 } from './artifacts.js';
 import { RuntimeError } from '../../../errors.js';
 
-export type OnnxExecutionProvider = 'cuda' | 'coreml' | 'cpu';
+type GpuExecutionProvider = 'cuda' | 'coreml' | 'dml';
+export type OnnxExecutionProvider = GpuExecutionProvider | 'cpu';
 export type OnnxExecutionProviderPreference = 'auto' | OnnxExecutionProvider;
 
 export type OnnxExecutionPolicy = {
@@ -692,13 +693,24 @@ function localOnnxSessionCacheCudaDeviceId(input: {
   executionProvider: OnnxExecutionProviderPreference;
   cudaDeviceId?: number;
 }): number | null {
-  if (input.executionProvider === 'cpu' || input.executionProvider === 'coreml') return null;
+  if (input.executionProvider !== 'cuda' && input.executionProvider !== 'auto') return null;
   return input.cudaDeviceId ?? null;
 }
 
 function normalizeCudaDeviceId(deviceId: number | undefined): number | undefined {
   if (deviceId === undefined || !Number.isFinite(deviceId)) return undefined;
   return Math.max(0, Math.floor(deviceId));
+}
+
+// The GPU provider that onnxruntime-node ships for each platform.
+const GPU_EXECUTION_PROVIDERS: Partial<Record<NodeJS.Platform, GpuExecutionProvider>> = {
+  linux: 'cuda',
+  darwin: 'coreml',
+  win32: 'dml',
+};
+
+export function gpuExecutionProvider(platform: NodeJS.Platform = process.platform): GpuExecutionProvider {
+  return GPU_EXECUTION_PROVIDERS[platform] ?? 'cuda';
 }
 
 export function candidateExecutionProviders(
@@ -710,16 +722,14 @@ export function candidateExecutionProviders(
     if (preference === 'cpu') return ['cpu'];
     return allowCpuFallback ? [preference, 'cpu'] : [preference];
   }
-  if (platform === 'linux') return allowCpuFallback ? ['cuda', 'cpu'] : ['cuda'];
-  if (platform === 'darwin') return allowCpuFallback ? ['coreml', 'cpu'] : ['coreml'];
-  if (!allowCpuFallback) return [];
-  return ['cpu'];
+  const gpu = GPU_EXECUTION_PROVIDERS[platform];
+  return [...(gpu ? [gpu] : []), ...(allowCpuFallback ? (['cpu'] as const) : [])];
 }
 
 export function isOnnxDeviceFailure(error: unknown): boolean {
   const message = errorMessage(error).toLowerCase();
   if (/\b(out of memory|oom|alloc(?:ation)? failed|alloc_failed)\b/.test(message)) return true;
-  if (/\b(cuda|cudnn|cublas|cufft|coreml|metal)\b/.test(message)) return true;
+  if (/\b(cuda|cudnn|cublas|cufft|coreml|metal|dml|directml|dmlexecutionprovider)\b/.test(message)) return true;
   if (/\b(ep|execution provider)\b/.test(message)) return true;
   if (/\b(device|gpu)\b.*\b(unavailable|failed|failure|lost|reset|exhausted)\b/.test(message)) return true;
   if (/\b(unavailable|failed|failure|lost|reset|exhausted)\b.*\b(device|gpu)\b/.test(message)) return true;
@@ -740,7 +750,7 @@ function onnxSessionCreateError(
 }
 
 function isGpuExecutionProvider(executionProvider: OnnxExecutionProvider): boolean {
-  return executionProvider === 'cuda' || executionProvider === 'coreml';
+  return executionProvider !== 'cpu';
 }
 
 function errorMessage(error: unknown): string {

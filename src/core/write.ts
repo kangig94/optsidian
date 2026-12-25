@@ -17,7 +17,7 @@ export function writeVaultFile(vaultRoot: string, params: WriteParams): Mutation
   const before = exists ? fs.readFileSync(target.abs, 'utf8') : '';
   const diff = simpleDiff(target.rel, before, params.content);
   if (!params.dryRun) {
-    atomicWriteFile(target.abs, params.content);
+    atomicWriteFile(target.abs, params.content, exists ? undefined : null);
   }
   return {
     ok: true,

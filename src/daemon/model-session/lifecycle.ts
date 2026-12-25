@@ -566,9 +566,7 @@ export class ModelSessionLifecycle {
 
   private isGpuRuntimeDeviceFailure(session: ModelSession, error: unknown, policy: DeviceLoadPolicy): boolean {
     if (policy.mode === 'cpu') return false;
-    if (session.device !== 'gpu' && session.executionProvider !== 'cuda' && session.executionProvider !== 'coreml') {
-      return false;
-    }
+    if (session.device !== 'gpu' && (session.executionProvider ?? 'cpu') === 'cpu') return false;
     return isOnnxDeviceFailure(error);
   }
 

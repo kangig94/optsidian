@@ -1,3 +1,4 @@
+import { gpuExecutionProvider } from '../core/search/dense/local-onnx.js';
 import type { SearchTextAnalysis } from '../core/search/analysis/channels.js';
 import type { SearchTextAnalysisOptions } from '../core/search/analysis/query.js';
 import type { SearchAnalyzer, SearchAnalyzerIdentity } from '../core/search/analyzer.js';
@@ -713,7 +714,7 @@ export function embeddingSlotPlan(
   cpuFallbackSlotIndex: number;
 } {
   const requestedWorkers = optionalWorkerCountFromEnv(env, 'OPTSIDIAN_SEARCH_EMBEDDING_WORKERS');
-  const provider = (env.OPTSIDIAN_SEARCH_EMBEDDING_PROVIDER ?? 'local-onnx').trim().toLowerCase();
+  const provider = (env.OPTSIDIAN_SEARCH_EMBEDDING_PROVIDER ?? 'none').trim().toLowerCase();
   if (provider !== 'local-onnx') {
     const slotCount = requestedWorkers ?? 1;
     return {
@@ -722,10 +723,11 @@ export function embeddingSlotPlan(
     };
   }
   const slotCount = Math.max(2, requestedWorkers ?? 2);
-  // The GPU slot's device is the platform's GPU accelerator: CUDA on Linux/Windows, CoreML on macOS.
+  // The GPU slot's device is the platform's GPU accelerator.
   // The GPU device owner drives it identically; only the execution provider differs.
+  const kind = gpuExecutionProvider(platform);
   const gpuSlotDevice: DaemonWorkerSlotDevice =
-    platform === 'darwin' ? { kind: 'coreml' } : { kind: 'cuda', deviceId: cudaDeviceIdFromEnv(env) };
+    kind === 'cuda' ? { kind, deviceId: cudaDeviceIdFromEnv(env) } : { kind };
   const slotDevices: DaemonWorkerSlotDevice[] = [gpuSlotDevice, { kind: 'cpu' }];
   while (slotDevices.length < slotCount) slotDevices.push({ kind: 'cpu' });
   return {

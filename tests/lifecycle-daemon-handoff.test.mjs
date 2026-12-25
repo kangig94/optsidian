@@ -37,7 +37,11 @@ import {
   SEARCH_DAEMON_PULSE_STALENESS_MS,
 } from '../src/daemon/protocol.ts';
 import { connectRpc, probeSocketPath } from '../src/daemon/transport.ts';
-import { hasReapingProofForTests, reapingSignalPlanForTests } from '../src/daemon/server.ts';
+import {
+  hasReapingProofForTests,
+  reapSupersessionTargetForTests,
+  reapingSignalPlanForTests,
+} from '../src/daemon/server.ts';
 
 const repoRoot = process.cwd();
 
@@ -616,6 +620,31 @@ test('AC4 same-protocol recovered predecessor aborts successor admission before 
   assert.deepEqual({ kind: result.kind, reason: result.reason }, { kind: 'wait', reason: 'not-needed' });
 });
 
+test('a live pid without a verifiable start identity is neither signalled nor fatal to the successor', async () => {
+  const runtimeDir = tempRoot();
+  const desired = desiredOwnerIdentity(process.execPath);
+  const bystander = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  try {
+    const owner = createOwnerRecord(desired, socketPathForOwner(runtimeDir, desired, 'gone'), 1, 'gone', bystander.pid);
+    const markerPath = reapedMarkerPath(runtimeDir, owner);
+    await reapSupersessionTargetForTests(
+      {
+        kind: 'same-protocol-wedged',
+        owner,
+        ownerPath: path.join(runtimeDir, 'gone.owner'),
+        token: { pid: bystander.pid, startId: `unverified:${bystander.pid}` },
+        markerPath,
+        supersession: supersessionPayload(owner, 'supersession', 0, markerPath),
+      },
+      { OPTSIDIAN_SEARCH_DAEMON_REAP_RPC_GRACE_MS: '20' },
+    );
+    assert.equal(bystander.exitCode, null);
+    assert.equal(bystander.signalCode, null);
+  } finally {
+    bystander.kill();
+  }
+});
+
 test('AC4 same-protocol wedged reaping escalates to SIGKILL and aborts if recovered', () => {
   assert.deepEqual(
     reapingSignalPlanForTests({
@@ -690,7 +719,7 @@ test('successor boot does not supersede a healthy (fresh-pulse) predecessor', as
     predecessorPid = first.pid;
 
     const successorSocket = socketPathForOwner(runtimeDir, desired, 'courtesy');
-    successor = spawn(binaryPath, ['__search-daemon'], {
+    successor = spawn(process.execPath, [binaryPath, '__search-daemon'], {
       env: {
         ...env,
         OPTSIDIAN_SEARCH_DAEMON_BINARY: binaryPath,
@@ -747,7 +776,7 @@ test('a superseded daemon self-drains at equal epoch and cleans only its own soc
     assert.equal(first.ready, true);
     victimPid = first.pid;
     const victimSocket = first.socketPath;
-    assert.equal(fs.existsSync(victimSocket), true);
+    assert.equal(await probeSocketPath(victimSocket), 'listening');
 
     // A different incarnation claims the slot at the SAME epoch on its OWN unique socket path —
     // the equal-epoch cold-start tie the total-order (`>=`) step-down must reap. A newer successor
@@ -760,7 +789,7 @@ test('a superseded daemon self-drains at equal epoch and cleans only its own soc
     assert.equal(exited, true, 'superseded daemon should self-drain and exit');
 
     // It cleans up its OWN unique socket on the way out, and never touches the successor's record.
-    assert.equal(fs.existsSync(victimSocket), false, 'stepped-down daemon should unlink its own socket');
+    assert.equal(await probeSocketPath(victimSocket), 'missing', 'stepped-down daemon should remove its own socket');
     assert.equal(registry.readOwner()?.incarnationId, 'successor-incarnation');
   } finally {
     if (victimPid !== undefined) {
@@ -789,7 +818,7 @@ test('failed deterministic socket start does not unlink a live incumbent socket 
     await listen(incumbent, socketPath);
     assert.equal(await probeSocketPath(socketPath), 'listening');
 
-    child = spawn(binaryPath, ['__search-daemon'], {
+    child = spawn(process.execPath, [binaryPath, '__search-daemon'], {
       env: {
         ...daemonEnv(runtimeDir),
         OPTSIDIAN_SEARCH_DAEMON_BINARY: binaryPath,
@@ -801,7 +830,6 @@ test('failed deterministic socket start does not unlink a live incumbent socket 
 
     assert.notEqual(exit.code, 0, exit.stderr);
     assert.equal(await probeSocketPath(socketPath), 'listening');
-    assert.equal(fs.existsSync(socketPath), true);
     assert.deepEqual(registry.readOwner(), owner);
   } finally {
     if (child && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
@@ -854,7 +882,7 @@ test('socketPathForOwner yields a unique path per incarnation nonce', () => {
     assert.notEqual(a, b);
     assert.notEqual(a, base);
     assert.notEqual(b, base);
-    assert.match(a, /-aaaaaaaa\.sock$/);
+    assert.match(a, /-aaaaaaaa(\.sock)?$/);
   } finally {
     fs.rmSync(runtimeDir, { recursive: true, force: true });
   }

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { UsageError } from '../errors.js';
+import { canonicalPath } from '../canonical-path.js';
 
 export type SafePath = {
   abs: string;
@@ -13,23 +14,41 @@ export type HardenedVaultFileRead = {
   stat: fs.Stats;
 };
 
-function normalizeForCompare(value: string): string {
+/** Equal for two spellings of one path. */
+export function pathKey(value: string): string {
   return process.platform === 'win32' ? value.toLowerCase() : value;
 }
 
 function isUnder(root: string, candidate: string): boolean {
-  const normalizedRoot = normalizeForCompare(path.resolve(root));
-  const normalizedCandidate = normalizeForCompare(path.resolve(candidate));
-  return normalizedCandidate === normalizedRoot || normalizedCandidate.startsWith(`${normalizedRoot}${path.sep}`);
+  const normalizedRoot = pathKey(path.resolve(root));
+  const normalizedCandidate = pathKey(path.resolve(candidate));
+  // A drive root (`V:\`) already ends with the separator.
+  const prefix = normalizedRoot.endsWith(path.sep) ? normalizedRoot : `${normalizedRoot}${path.sep}`;
+  return normalizedCandidate === normalizedRoot || normalizedCandidate.startsWith(prefix);
 }
 
 export function vaultRealpath(vaultRoot: string): string {
-  return fs.realpathSync(vaultRoot);
+  return canonicalPath(vaultRoot);
 }
 
 export function vaultRelative(vaultRoot: string, abs: string): string {
   const rel = path.relative(vaultRoot, abs) || '.';
   return rel.split(path.sep).join('/');
+}
+
+/** True when `candidate` is `directory` or inside it once links are followed. Neither has to exist yet. */
+export function isInsideDirectory(directory: string, candidate: string): boolean {
+  return isUnder(followLinks(directory), followLinks(candidate));
+}
+
+function followLinks(input: string): string {
+  const existing = nearestExistingParent(input);
+  return path.join(canonicalPath(existing), path.relative(existing, path.resolve(input)));
+}
+
+/** Equal for two paths that name one directory entry, through whatever linked folders they reach it. */
+export function entryKey(abs: string): string {
+  return pathKey(path.join(followLinks(path.dirname(abs)), path.basename(abs)));
 }
 
 function nearestExistingParent(abs: string): string {
@@ -57,8 +76,10 @@ export function resolveVaultPath(
     throw new UsageError(`Path is outside the vault: ${input}`);
   }
 
+  assertStorableName(isUnder(vaultRoot, abs) ? vaultRoot : rootReal, abs, input);
+
   if (fs.existsSync(abs)) {
-    const real = fs.realpathSync(abs);
+    const real = canonicalPath(abs);
     if (!isUnder(rootReal, real)) {
       throw new UsageError(`Path resolves outside the vault: ${input}`);
     }
@@ -66,13 +87,30 @@ export function resolveVaultPath(
     throw new UsageError(`Path does not exist: ${input}`);
   } else {
     const parent = nearestExistingParent(path.dirname(abs));
-    const parentReal = fs.realpathSync(parent);
+    const parentReal = canonicalPath(parent);
     if (!isUnder(rootReal, parentReal)) {
       throw new UsageError(`Path parent resolves outside the vault: ${input}`);
+    }
+    if (!fs.statSync(parent).isDirectory()) {
+      throw new UsageError(`Path parent is not a directory: ${input}`);
     }
   }
 
   return { abs, rel: vaultRelative(vaultRoot, abs) };
+}
+
+// Windows refuses these or stores them under another name: `a.md:x` hides text inside a.md, and `a.md.`
+// is not a.md.
+function assertStorableName(root: string, abs: string, input: string): void {
+  if (process.platform !== 'win32') return;
+  if (
+    path
+      .relative(root, abs)
+      .split(path.sep)
+      .some((part) => /[<>:"|?*]|[. ]$/.test(part))
+  ) {
+    throw new UsageError(`Path is not a valid Windows file name: ${input}`);
+  }
 }
 
 export function readVaultFileHardened(vaultRoot: string, input: string): HardenedVaultFileRead {
@@ -81,7 +119,7 @@ export function readVaultFileHardened(vaultRoot: string, input: string): Hardene
   const rel = relativePathUnderVault(vaultRoot, rootReal, resolved.abs, input);
   const abs = path.join(rootReal, rel);
   const safe = { abs, rel: rel.split(path.sep).join('/') };
-  const parentReal = fs.realpathSync(path.dirname(abs));
+  const parentReal = canonicalPath(path.dirname(abs));
   if (!isUnder(rootReal, parentReal)) {
     throw new UsageError(`Path parent resolves outside the vault: ${input}`);
   }
@@ -178,7 +216,7 @@ function assertNoSymlinkComponents(rootReal: string, abs: string, input: string)
 }
 
 function assertOpenFileStillUnderVault(rootReal: string, abs: string, opened: fs.Stats, input: string): void {
-  const real = fs.realpathSync(abs);
+  const real = canonicalPath(abs);
   if (!isUnder(rootReal, real)) {
     throw new UsageError(`Path resolves outside the vault: ${input}`);
   }

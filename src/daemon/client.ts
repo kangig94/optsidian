@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import type {
   CompactResult,
   ControlDaemonMethod,
@@ -48,7 +49,8 @@ import {
   type OwnerRecord,
   type OwnerRegistry,
 } from './owner-registry.js';
-import { createProcessToken } from '../core/lifecycle/process-token.js';
+import { createProcessToken, isAlive } from '../core/lifecycle/process-token.js';
+import { RuntimeError } from '../errors.js';
 import type {
   SearchIndexMutationResult,
   SearchIndexPruneResult,
@@ -58,6 +60,7 @@ import type {
 } from '../core/types.js';
 import { vaultRealpath, walkFiles } from '../core/path.js';
 import { effectiveSearchRuntimeProfile, type SearchRuntimeProfile } from './runtime-profile.js';
+import { scriptExecArgv } from '../entry-scripts.js';
 
 export type SearchDaemonClient = {
   retrieve(request: RetrieveClientRequest): Promise<RetrieveResult>;
@@ -440,6 +443,34 @@ export function createSearchDaemonClient(options: SearchDaemonClientOptions = {}
   };
 }
 
+const DAEMON_STOP_TIMEOUT_MS = 30_000;
+
+/** Stops this install's search daemon and waits for its process to end. Never starts one. */
+export async function stopSearchDaemon(env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  const desired = desiredOwnerIdentity(defaultSearchDaemonBinaryPath(env), env);
+  const owner = createOwnerRegistry({ env, desired }).readOwner();
+  if (!owner) return;
+  const daemon = createProcessToken(owner.pid);
+  let connection: RpcConnection;
+  try {
+    connection = await connectRpc(owner.socketPath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ECONNREFUSED') return; // The record outlived its daemon.
+    throw error;
+  }
+  try {
+    await connection.request(makeRpcRequest(owner, 'control', 'Shutdown', {}, {}));
+  } finally {
+    await connection.close();
+  }
+  const deadline = Date.now() + DAEMON_STOP_TIMEOUT_MS;
+  while (isAlive(daemon)) {
+    if (Date.now() >= deadline) throw new RuntimeError(`Search daemon (pid ${owner.pid}) did not stop; retry shortly.`);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
 type OwnerPulseProofInvalidReason =
   | 'missing'
   | 'unreadable'
@@ -625,9 +656,13 @@ function spawnDefaultDaemon(
   successorEnv: Record<string, string>,
 ): Promise<{ pid?: number }> {
   return new Promise((resolve, reject) => {
-    const child = spawn(binaryPath, ['__search-daemon'], {
+    // The binary is a shebang script, which Windows cannot execute directly.
+    const child = spawn(process.execPath, [...scriptExecArgv(binaryPath), binaryPath, '__search-daemon'], {
       detached: true,
       stdio: 'ignore',
+      windowsHide: true,
+      // Windows keeps a process's working directory from being renamed or deleted while it runs.
+      cwd: os.homedir(),
       env: {
         ...env,
         OPTSIDIAN_SEARCH_DAEMON_RUNTIME_DIR: runtimeDir,

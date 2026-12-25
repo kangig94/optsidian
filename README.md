@@ -12,29 +12,40 @@ discover exact command syntax through MCP routing and `optsidian --help`.
 
 ## Install
 
-**Requirements:** Node.js 24.15.0+, `curl`, a working `obsidian` CLI on `PATH`,
-and Linux or macOS for the managed installer/update flow. GitHub CLI (`gh`) is
-required for the default release attestation check; use the explicit checksum
-fallback only in constrained environments.
+**Requirements:** Windows, macOS, or Linux; Node.js 24.15.0+ with npm; and a working
+`obsidian` CLI on `PATH`. Updating also needs the GitHub CLI (`gh`), which verifies
+that a release was built by this repository.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/kangig94/optsidian/main/scripts/install.sh | bash
+curl -fLO https://github.com/kangig94/optsidian/releases/latest/download/optsidian.tgz
+npm install -g ./optsidian.tgz
+optsidian-mcp register
 ```
 
-The installer downloads public release assets without GitHub credentials,
-verifies checksums and GitHub release attestations, installs `optsidian` and
-`optsidian-mcp` into `~/.local/bin`, writes managed install metadata under
-`~/.cache/optsidian`, and registers detected Codex/Claude clients.
+In Windows PowerShell 5.1, type `curl.exe` instead of `curl`.
 
-Pin MCP to one vault if you do not want it to follow the active Obsidian GUI
-vault:
+npm puts `optsidian` and `optsidian-mcp` on `PATH`. `register` adds the MCP server to
+the Claude and Codex CLIs it finds. To verify the download, run this before `npm install`:
 
 ```bash
-export OPTSIDIAN_VAULT_PATH=/path/to/vault
-curl -fsSL https://raw.githubusercontent.com/kangig94/optsidian/main/scripts/install.sh | bash
+curl -fLO https://github.com/kangig94/optsidian/releases/latest/download/attestation.json
+gh attestation verify optsidian.tgz --repo kangig94/optsidian --signer-workflow kangig94/optsidian/.github/workflows/release.yml --bundle attestation.json
 ```
 
-Update:
+The package has no dependencies. For Korean search, turn on the Kiwi analyzer; it is
+downloaded on first use:
+
+```bash
+optsidian config set search.extraLangs=ko
+```
+
+Pin MCP to one vault if you do not want it to follow the active Obsidian GUI vault:
+
+```bash
+optsidian-mcp register --vault-path /path/to/vault
+```
+
+Update, or repair by installing again:
 
 ```bash
 optsidian update
@@ -43,19 +54,15 @@ optsidian update
 Uninstall:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/kangig94/optsidian/main/scripts/uninstall.sh | bash
+optsidian-mcp unregister
+npm uninstall -g optsidian
 ```
 
-If release attestation verification is unavailable:
+Caches and downloaded models stay in `~/.cache/optsidian`, and settings in `~/.config/optsidian`,
+until you delete those folders.
 
-```bash
-export OPTSIDIAN_RELEASE_VERIFY=checksum
-curl -fsSL https://raw.githubusercontent.com/kangig94/optsidian/main/scripts/install.sh | bash
-```
-
-Checksum-only verification exists for migration and constrained environments.
-Attestations are preferred, and checksum-only mode is planned to go away in a
-future breaking release.
+Versions before 0.3.0 cannot update to this package. Delete `optsidian` and `optsidian-mcp`
+from `~/.local/bin`, then install as above.
 
 ## Try It Now
 
@@ -90,10 +97,12 @@ For a non-standard Obsidian binary:
 export OPTSIDIAN_OBSIDIAN_BIN=/path/to/obsidian
 ```
 
+On Windows this must be a program, not a `.cmd` or `.bat` wrapper.
+
 ## MCP
 
-`optsidian-mcp` runs a local MCP server over stdio. The installer registers it
-for detected Codex/Claude clients automatically.
+`optsidian-mcp` runs a local MCP server over stdio. `optsidian-mcp register`
+adds it to the Codex and Claude CLIs.
 
 Manual client config:
 
@@ -126,11 +135,10 @@ Claude Code stores MCP servers per config directory. If you use multiple Claude
 config dirs, register each one:
 
 ```bash
-CLAUDE_CONFIG_DIR=$HOME/.claude-work claude mcp add optsidian -s user -- ~/.local/bin/optsidian-mcp
+CLAUDE_CONFIG_DIR=$HOME/.claude-work optsidian-mcp register
 ```
 
-Add `-e OPTSIDIAN_VAULT_PATH=/path/to/vault` if that config should be pinned to
-one vault.
+Add `--vault-path /path/to/vault` if that config should be pinned to one vault.
 
 ## Search And Cache
 
@@ -155,9 +163,21 @@ Regex grep/edit uses a pinned RE2 wasm runtime. The wasm package is downloaded
 on demand without credentials, verified by embedded hashes, and cached under the
 optsidian cache root.
 
-## Dense Search GPU Runtime
+## Vector Search (Off By Default)
 
-Dense semantic search uses ONNX Runtime. On Linux, GPU acceleration requires the
+`retrieval=vector`, `retrieval=hybrid`, and `similarity` are off. They need the
+coral-needle vector engine, which is not publicly available, and nothing for them is
+installed or downloaded. To try them with your own copy of the engine:
+
+```bash
+npm install -g onnxruntime-node@1.26.0 @huggingface/tokenizers
+export OPTSIDIAN_CORAL_NEEDLE_BINDING=/path/to/coral-needle.node
+export OPTSIDIAN_SEARCH_EMBEDDING_PROVIDER=local-onnx
+```
+
+The first use then downloads the embedding model, about 2 GB for the default `bge-m3`.
+
+Embedding uses ONNX Runtime. On Linux, GPU acceleration requires the
 CUDA 12.x runtime and cuDNN 9 built for CUDA 12. Install cuDNN from NVIDIA's
 CUDA repository, not the default Ubuntu package set. For Ubuntu 24.04 x86_64:
 
@@ -173,15 +193,16 @@ sudo ldconfig
 `libcudnn.so.9`. If you also need headers or development symlinks, install
 `libcudnn9-dev-cuda-12`. cuDNN 9 must be the cu12 build to match
 `onnxruntime-node`'s CUDA execution provider. macOS uses the CoreML/Metal
-execution provider and does not require cuDNN.
+execution provider and does not require cuDNN. Windows uses DirectML, which
+needs no extra runtime.
 
 `OPTSIDIAN_SEARCH_MODEL_DEVICE` controls dense model placement. The default
-`auto` policy probes real free memory (Linux GPU VRAM via `nvidia-smi`, macOS
+`auto` policy probes real free memory (Linux and Windows GPU VRAM via `nvidia-smi`, macOS
 free system RAM for unified memory), uses GPU when the model fits with
 headroom, and otherwise uses CPU; if an auto-selected GPU load fails, it falls
 back to CPU-only dense search. Set `OPTSIDIAN_SEARCH_MODEL_DEVICE=cpu` to force CPU for
 measurements or isolation. Set `OPTSIDIAN_SEARCH_MODEL_DEVICE=gpu` for strict
-GPU mode: if CUDA/cuDNN/CoreML or GPU memory is unavailable, optsidian errors
+GPU mode, which Windows needs for a GPU not made by NVIDIA: if the provider or GPU memory is unavailable, optsidian errors
 instead of silently using CPU.
 
 Dense query and document encodes share a daemon-global GPU owner. Queries pass
@@ -231,9 +252,8 @@ For agents, the MCP routing tool is the source of truth.
   `CLAUDE_CONFIG_DIR` explicitly.
 - Permission errors under `~/.cache/optsidian`: optsidian may have been run with
   `sudo` before; fix ownership or remove that cache path.
-- Attestation verification fails because `gh` is unavailable: install/update can
-  use explicit `OPTSIDIAN_RELEASE_VERIFY=checksum`, but attestations are the
-  default trust path.
+- `optsidian update` cannot find `gh`: install the GitHub CLI, or install the
+  release package again with npm.
 
 ## Development
 

@@ -4,6 +4,7 @@ import path from 'node:path';
 import { RuntimeError } from '../errors.js';
 import { findObsidianAppLaunch, mergeObsidianLaunchEnv, recoverLinuxGuiEnv } from './launcher.js';
 import { resolveObsidianVaultRoot, resolveVaultPathInput } from './obsidian.js';
+import { canonicalPathOrResolved } from '../canonical-path.js';
 
 export type OpenObsidianGuiResult = {
   ok: true;
@@ -111,7 +112,8 @@ function launchDetached(command: string, args: string[], env: NodeJS.ProcessEnv)
   const child = spawn(command, args, {
     detached: true,
     stdio: 'ignore',
-    env,
+    // Obsidian outlives this process, so it must not inherit a setting meant only for it.
+    env: { ...env, NoDefaultCurrentDirectoryInExePath: undefined },
   });
   child.on('error', () => {});
   child.unref();
@@ -124,13 +126,13 @@ async function waitForNativeVaultReady(options: {
 }): Promise<string> {
   const deadline = Date.now() + options.timeoutMs;
   const startedAt = Date.now();
-  const expected = options.expectedVaultPath ? realpathForCompare(options.expectedVaultPath) : undefined;
+  const expected = options.expectedVaultPath ? canonicalPathOrResolved(options.expectedVaultPath) : undefined;
   let lastReason = 'native vault resolution has not succeeded yet';
 
   while (Date.now() <= deadline) {
     try {
       const activeVault = resolveObsidianVaultRoot({ env: options.env });
-      if (!expected || realpathForCompare(activeVault) === expected) {
+      if (!expected || canonicalPathOrResolved(activeVault) === expected) {
         return activeVault;
       }
       lastReason = `native vault is ${activeVault}`;
@@ -141,15 +143,6 @@ async function waitForNativeVaultReady(options: {
   }
 
   throw new RuntimeError(`Timed out waiting for Obsidian GUI native vault resolution. Last status: ${lastReason}`);
-}
-
-function realpathForCompare(input: string): string {
-  const resolved = path.resolve(input);
-  try {
-    return fs.realpathSync(resolved);
-  } catch {
-    return resolved;
-  }
 }
 
 function sleep(ms: number): Promise<void> {

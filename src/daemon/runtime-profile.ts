@@ -15,7 +15,8 @@ import { DEFAULT_PARTITION_BITS, INDEX_BUILD_VERSION } from './search-store/buil
 
 export const SEARCH_RUNTIME_PROFILE_SCHEMA_VERSION = 4;
 
-type SearchEmbeddingProviderKind = 'local-onnx' | 'deterministic-hash';
+// `none` turns vector search off: nothing is embedded, and no model or vector engine is downloaded.
+type SearchEmbeddingProviderKind = 'none' | 'local-onnx' | 'deterministic-hash';
 export type SearchModelDevicePolicy = 'auto' | 'cpu' | 'gpu';
 
 type SearchRuntimeProfileIndexSettings = IndexAffectingSearchSettings & {
@@ -204,7 +205,7 @@ export function normalizeSearchRuntimeProfile(value: unknown): SearchRuntimeProf
       partitionBits: positiveInt(index.partitionBits ?? DEFAULT_PARTITION_BITS, 'search runtime partition bits'),
     },
     embedding: {
-      provider: normalizeEmbeddingProvider(embedding.provider ?? 'local-onnx', 'search runtime embedding provider'),
+      provider: normalizeEmbeddingProvider(embedding.provider ?? 'none', 'search runtime embedding provider'),
       model: normalizeEmbeddingModel(embedding.model ?? 'bge-m3', 'search runtime embedding model'),
       devicePolicy: normalizeDevicePolicy(embedding.devicePolicy, 'search runtime embedding device policy'),
     },
@@ -354,10 +355,7 @@ function embeddingModel(env: NodeJS.ProcessEnv, settings: OptsidianSettings): 'b
 }
 
 function embeddingProvider(env: NodeJS.ProcessEnv): SearchEmbeddingProviderKind {
-  return normalizeEmbeddingProvider(
-    env.OPTSIDIAN_SEARCH_EMBEDDING_PROVIDER ?? 'local-onnx',
-    'search embedding provider',
-  );
+  return normalizeEmbeddingProvider(env.OPTSIDIAN_SEARCH_EMBEDDING_PROVIDER ?? 'none', 'search embedding provider');
 }
 
 function embeddingDevice(env: NodeJS.ProcessEnv): SearchModelDevicePolicy {
@@ -430,9 +428,10 @@ function normalizeEmbeddingModel(value: unknown, label: string): 'bge-m3' | 'mul
 
 function normalizeEmbeddingProvider(value: unknown, label: string): SearchEmbeddingProviderKind {
   const raw = stringValue(String(value), label).trim().toLowerCase();
+  if (raw === 'none') return 'none';
   if (raw === 'local-onnx' || raw === 'onnx') return 'local-onnx';
   if (raw === 'deterministic-hash' || raw === 'deterministic') return 'deterministic-hash';
-  throw new Error(`${label} must be local-onnx or deterministic-hash`);
+  throw new Error(`${label} must be none, local-onnx, or deterministic-hash`);
 }
 
 function normalizeDevicePolicy(value: unknown, label: string): SearchModelDevicePolicy {

@@ -172,6 +172,8 @@ export type DaemonSnapshotStoreOptions = {
   durableRenameLinkGraph?: DurableRename;
   vectorPool?: VectorGenerationPool;
   embeddingSetBuilder?: RetrievalEmbeddingSetBuilder;
+  /** False publishes lexical snapshots only. */
+  denseEnabled?: boolean;
   lexicalIdentityHash?: string;
   publisherRegistry?: VaultPublisherRegistry;
   reclamationAuthority?: SharedReclamationAuthority;
@@ -459,6 +461,7 @@ export class DaemonSnapshotStore implements SnapshotStore {
   private readonly renameLinkGraph: DurableRename;
   private readonly vectorPool: VectorGenerationPool | undefined;
   private readonly embeddingSetBuilder: RetrievalEmbeddingSetBuilder;
+  private readonly denseEnabled: boolean;
   private readonly publisherRegistry: VaultPublisherRegistry;
   private readonly reclamationAuthority: SharedReclamationAuthority;
   private readonly tenancyFence: TenancyFenceProvider & { writerToken?: CurrentWriterToken };
@@ -513,7 +516,6 @@ export class DaemonSnapshotStore implements SnapshotStore {
     this.baseReuseImplementationIdentity = computeBaseReuseImplementationIdentity({
       analyzerIdentity: this.analyzerIdentity,
       env: this.env,
-      cwd: process.cwd(),
     });
     this.lexicalIdentityHash = options.lexicalIdentityHash ?? 'default-lexical';
     this.snapshotBuilder = options.snapshotBuilder;
@@ -522,6 +524,7 @@ export class DaemonSnapshotStore implements SnapshotStore {
     this.renameManifest = options.durableRenameManifest ?? durableRename;
     this.renameLinkGraph = options.durableRenameLinkGraph ?? durableRename;
     this.vectorPool = options.vectorPool;
+    this.denseEnabled = options.denseEnabled ?? true;
     this.embeddingSetBuilder = options.embeddingSetBuilder ?? createConfiguredEmbeddingSetBuilder(settings, this.env);
     this.publisherRegistry = options.publisherRegistry ?? new VaultPublisherRegistry();
     this.reclamationAuthority = options.reclamationAuthority ?? new SharedReclamationAuthority();
@@ -548,7 +551,7 @@ export class DaemonSnapshotStore implements SnapshotStore {
     try {
       const paths = this.paths(vaultRoot);
       const snapshotId = await this.withLifecycleStore(paths, () => this.ensureIndexedSnapshot(paths, context));
-      if (!context.embeddingLane) {
+      if (this.denseEnabled && !context.embeddingLane) {
         const loadedBefore = new Set(this.loaded.keys());
         try {
           const retrieval = await this.ensureActiveRetrievalSnapshot(paths.vaultRoot, context);
@@ -644,7 +647,7 @@ export class DaemonSnapshotStore implements SnapshotStore {
     context: SnapshotRequestContext = {},
   ): Promise<SnapshotDirtyFoldResult> {
     const foldQueuedDocument = this.embeddingSetBuilder.foldQueuedDocument?.bind(this.embeddingSetBuilder);
-    if (dirtyMarks.length === 0 || !foldQueuedDocument) {
+    if (!this.denseEnabled || dirtyMarks.length === 0 || !foldQueuedDocument) {
       return { requested: dirtyMarks.length, folded: [], skipped: [...dirtyMarks] };
     }
     const paths = this.paths(vaultRoot);
@@ -856,6 +859,7 @@ export class DaemonSnapshotStore implements SnapshotStore {
     desiredEmbeddingSpace: EmbeddingSpaceId,
   ): Promise<DenseAttachmentResult> {
     readContext.desiredEmbeddingSpace = desiredEmbeddingSpace;
+    if (!this.denseEnabled) return this.denseUnavailable(readContext, 'unavailable', 'vector-search-off');
     const lexicalLoaded = this.loadedForPin(readContext.lexicalPin);
     const paths = this.paths(lexicalLoaded.vaultRoot);
     const candidate = await this.resolveDenseGenerationAttachCandidate(readContext, paths, desiredEmbeddingSpace);
@@ -1237,7 +1241,7 @@ export class DaemonSnapshotStore implements SnapshotStore {
           };
         }
         this.activeByVault.set(paths.storeId, active.corpus.snapshotId);
-        if (!this.retrievalReadyForEdition(paths, active)) {
+        if (this.denseEnabled && !this.retrievalReadyForEdition(paths, active)) {
           void this.enqueueDensePublication(paths, active, context, { force: true }).catch(() => undefined);
         }
         context.progress?.({
@@ -1303,13 +1307,14 @@ export class DaemonSnapshotStore implements SnapshotStore {
     this.markSweepGc(paths);
     const publisher = this.publisherFor(paths);
     const scanBoundary = publisher.recordScanBoundary();
+    const prepareRetrieval = this.denseEnabled && options.prepareRetrieval;
     const result = await publisher.enqueue({
       kind: options.intentKind ?? 'refresh',
       scanBoundary,
       deadline: context.deadline,
       cancellationId: context.cancellationId,
       requestContext: context,
-      prepareRetrieval: options.prepareRetrieval,
+      prepareRetrieval,
       useActiveBase: options.useActiveBase,
       incrementalFallbackReason: options.incrementalFallbackReason,
     });
@@ -1318,7 +1323,7 @@ export class DaemonSnapshotStore implements SnapshotStore {
     // Attach the rejection handler at creation so the fire-and-forget branch (background embedding
     // lane, not awaited below) can never surface a STALE_INCARNATION reject as an unhandledRejection
     // during a lease handoff; the awaited branch simply awaits the already-guarded promise.
-    const densePublication = options.prepareRetrieval
+    const densePublication = prepareRetrieval
       ? this.enqueueDensePublication(paths, edition, context).catch(() => undefined)
       : undefined;
     if (densePublication && (options.awaitDense || !context.embeddingLane)) {

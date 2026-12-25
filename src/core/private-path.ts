@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { RuntimeError } from '../errors.js';
+import { replaceByRenameSync } from '../replace-by-rename.js';
 
 const PRIVATE_DIR_MODE = 0o700;
 export const PRIVATE_FILE_MODE = 0o600;
@@ -69,7 +70,7 @@ export function writePrivateFileAtomicSync(
     assertExistingPrivateFileTarget(target, label);
     fs.writeFileSync(tmp, data, { flag: 'wx', mode: PRIVATE_FILE_MODE });
     chmodPrivateSync(tmp, PRIVATE_FILE_MODE, `${label} temporary file`, 'file');
-    fs.renameSync(tmp, target);
+    replaceByRenameSync(tmp, target);
     chmodPrivateSync(target, PRIVATE_FILE_MODE, label, 'file');
   } catch (error) {
     try {
@@ -82,7 +83,8 @@ export function writePrivateFileAtomicSync(
 }
 
 export function fsyncFileSync(filePath: string): void {
-  const fd = fs.openSync(filePath, 'r');
+  // Windows only flushes through a writable handle.
+  const fd = fs.openSync(filePath, 'r+');
   try {
     fs.fsyncSync(fd);
   } finally {
@@ -91,16 +93,13 @@ export function fsyncFileSync(filePath: string): void {
 }
 
 export function fsyncDirSync(dirPath: string): void {
+  // Windows has no directory flush; fsync on a directory handle fails with EPERM.
+  if (process.platform === 'win32') return;
+  const fd = fs.openSync(dirPath, 'r');
   try {
-    const fd = fs.openSync(dirPath, 'r');
-    try {
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
-  } catch (error) {
-    if (process.platform === 'win32' && errorCode(error) === 'EISDIR') return;
-    throw error;
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
   }
 }
 

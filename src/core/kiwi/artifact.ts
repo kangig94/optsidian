@@ -6,6 +6,7 @@ import { RuntimeError } from '../../errors.js';
 import { optsidianCacheRoot } from '../cache-root.js';
 import { installArtifact, type ArtifactVerifyDepth } from '../lifecycle/artifact-install.js';
 import { ensurePrivateDirSync, writePrivateFileSync } from '../private-path.js';
+import { replaceByRenameSync } from '../../replace-by-rename.js';
 
 export const KIWI_NLP_VERSION = '0.23.0';
 export const KIWI_MODEL_VERSION = '0.23.0';
@@ -613,7 +614,7 @@ function verifyStagedKiwiWasm(stagingDir: string): string {
 function replaceArtifactDir(stagingDir: string, artifactDir: string): void {
   ensurePrivateDirSync(path.dirname(artifactDir), 'Optsidian Kiwi artifact directory');
   fs.rmSync(artifactDir, { recursive: true, force: true });
-  fs.renameSync(stagingDir, artifactDir);
+  replaceByRenameSync(stagingDir, artifactDir);
 }
 
 function createManifest(): KiwiModelArtifactManifest {

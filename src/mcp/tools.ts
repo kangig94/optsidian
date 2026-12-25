@@ -1,5 +1,4 @@
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import { type McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import * as z from 'zod/v4';
@@ -10,6 +9,7 @@ import type { EditParams, EditSelector, LineRange } from '../core/types.js';
 import { usagePayload } from '../cli/help.js';
 import { UsageError } from '../errors.js';
 import { runAsyncTool, runTool, type ToolPayload } from './result.js';
+import { cliEntryScript, scriptExecArgv } from '../entry-scripts.js';
 
 const usageArgsSchema = z.object({});
 
@@ -110,11 +110,12 @@ export function createToolHandlers(resolveVaultRoot: () => string, onToolCall?: 
 // (read/search/similarity/grep/frontmatter) read the vault — identically to the real CLI. This is
 // the only tool that drives native/plugin commands; the file-mutation tools above do not.
 function runOptsidianCommand(args: CommandRunToolArgs): ToolPayload {
-  const cliBin = fileURLToPath(new URL('optsidian', import.meta.url));
-  const argv = [cliBin, args.command, ...(args.args ?? [])];
+  const cliBin = cliEntryScript();
+  const argv = [...scriptExecArgv(cliBin), cliBin, args.command, ...(args.args ?? [])];
   const result = spawnSync(process.execPath, argv, {
     encoding: 'utf8',
     maxBuffer: 32 * 1024 * 1024,
+    windowsHide: true,
   });
   if (result.error) {
     return {
@@ -155,7 +156,7 @@ export function registerOptsidianTools(
     'command_run',
     {
       description:
-        'Run any Optsidian command (CLI-only like read/search/similarity/grep/frontmatter, or native-delegated like para-zk:* and other plugin commands) and capture its output. Use this when you need a command beyond the file-mutation tools — it reaches the running Obsidian. Pass the command verb in `command` and key=value tokens in `args` (argv, no shell). Returns {ok, command, exit_code, stdout, stderr}.',
+        'Run any Optsidian command (CLI-only like read/search/similarity/grep/frontmatter, or native-delegated like para-zk:* and other plugin commands) and capture its output. Use this when you need a command beyond the file-mutation tools — it reaches the running Obsidian. Vector search is off by default, so `similarity` and `retrieval=vector|hybrid` then return an error. Pass the command verb in `command` and key=value tokens in `args` (argv, no shell). Returns {ok, command, exit_code, stdout, stderr}.',
       inputSchema: commandRunArgsSchema.shape,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },

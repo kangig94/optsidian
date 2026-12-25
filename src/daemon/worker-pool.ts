@@ -1,14 +1,12 @@
-import fs from 'node:fs';
 import os from 'node:os';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { Worker, type TransferListItem } from 'node:worker_threads';
 import type { SearchIndexProgressUpdate } from './protocol.js';
 import { logSearchDaemonProcessError } from './supervise.js';
+import { cliEntryScript, scriptExecArgv } from '../entry-scripts.js';
 
 type DaemonWorkerKind = 'analyzer' | 'search' | 'embedding' | 'vector';
 
-export type DaemonWorkerSlotDevice = { kind: 'cpu' } | { kind: 'cuda'; deviceId: number } | { kind: 'coreml' };
+export type DaemonWorkerSlotDevice = { kind: 'cpu' } | { kind: 'cuda'; deviceId: number } | { kind: 'coreml' | 'dml' };
 
 export type DaemonWorkerRequest = {
   type: string;
@@ -165,7 +163,7 @@ export class DaemonWorkerPool {
       DEFAULT_WORKER_HEAP_GUARD_BYTES;
     this.options = {
       env,
-      workerScript: defaultWorkerScript(),
+      workerScript: cliEntryScript(),
       maxQueueSize: DEFAULT_MAX_QUEUE_SIZE,
       maxCrashRetries: DEFAULT_MAX_CRASH_RETRIES,
       microbatchSize: DEFAULT_MICROBATCH_SIZE,
@@ -417,7 +415,7 @@ export class DaemonWorkerPool {
         microbatchSize: this.options.microbatchSize,
       },
       env: this.options.env,
-      execArgv: workerExecArgv(),
+      execArgv: scriptExecArgv(this.options.workerScript),
     });
     const slot: WorkerSlot = {
       id,
@@ -808,20 +806,6 @@ export function optionalWorkerCountFromEnv(env: NodeJS.ProcessEnv, key: string):
   return Math.max(1, Number(raw));
 }
 
-function defaultWorkerScript(): string {
-  const distCli = path.resolve(process.cwd(), 'dist', 'optsidian');
-  if (fs.existsSync(distCli)) return distCli;
-  const sourceCli = fileURLToPath(new URL('../cli.ts', import.meta.url));
-  if (fs.existsSync(sourceCli)) return sourceCli;
-  const bundled = process.argv[1];
-  if (bundled && fs.existsSync(bundled)) return bundled;
-  return fileURLToPath(import.meta.url);
-}
-
-function workerExecArgv(): string[] {
-  return process.execArgv.filter((arg) => arg === '--import' || arg === 'tsx' || arg.endsWith('/tsx'));
-}
-
 function envBytes(env: NodeJS.ProcessEnv, key: string): number | undefined {
   const raw = env[key]?.trim();
   if (!raw || !/^\d+$/.test(raw)) return undefined;
@@ -845,8 +829,7 @@ function normalizeSlotDevices(
 
 function normalizeSlotDevice(device: DaemonWorkerSlotDevice): DaemonWorkerSlotDevice {
   if (device.kind === 'cuda') return { kind: 'cuda', deviceId: Math.max(0, Math.floor(device.deviceId)) };
-  if (device.kind === 'coreml') return { kind: 'coreml' };
-  return { kind: 'cpu' };
+  return { kind: device.kind };
 }
 
 function memoryRestartReason(

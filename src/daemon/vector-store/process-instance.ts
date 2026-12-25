@@ -1,7 +1,5 @@
-import { fork, type ChildProcess } from 'node:child_process';
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { once } from 'node:events';
+import { fork, type ChildProcess, type ForkOptions, type SpawnOptions } from 'node:child_process';
 import { ensureCoralNeedleBinding } from './artifact.js';
 import type {
   CoralChunkRecord,
@@ -13,6 +11,7 @@ import type {
   VectorStoreKey,
   VectorStoreRole,
 } from './types.js';
+import { scriptExecArgv, vectorProcessEntryScript } from '../../entry-scripts.js';
 
 type ProcessRequest =
   | { id: number; type: 'initStore'; payload: { dbPath: string } }
@@ -82,11 +81,15 @@ class CoralNeedleProcessInstance implements CoralNeedleInstance {
     this.generationId = input.generationId;
     this.dbPath = input.dbPath;
     this.instanceId = `${input.role}:${input.key.vaultStateHash}:${input.key.embeddingSetId}:${input.generationId}:${process.pid}:${Date.now()}:${Math.random().toString(16).slice(2)}`;
-    this.child = fork(options.scriptPath ?? defaultProcessScript(), [], {
+    const script = options.scriptPath ?? vectorProcessEntryScript();
+    // `fork` passes `windowsHide` through to `spawn`, but ForkOptions does not declare it.
+    const forkOptions: ForkOptions & Pick<SpawnOptions, 'windowsHide'> = {
       env: options.env ?? process.env,
-      execArgv: processExecArgv(),
+      execArgv: scriptExecArgv(script),
       stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
-    });
+      windowsHide: true,
+    };
+    this.child = fork(script, [], forkOptions);
     this.child.on('message', (message) => {
       this.handleReply(message as ProcessReply);
     });
@@ -140,7 +143,11 @@ class CoralNeedleProcessInstance implements CoralNeedleInstance {
       // Any close-RPC failure is non-actionable during teardown (channel closed, child already
       // exited, or an app-level close error we cannot recover from) — the kill below still runs.
     } finally {
+      // Windows cannot rename or remove the store until the process that opened it is gone.
+      const running = this.child.pid !== undefined && this.child.exitCode === null && this.child.signalCode === null;
+      const exited = running ? once(this.child, 'exit') : undefined;
       this.child.kill();
+      await exited;
     }
   }
 
@@ -173,16 +180,4 @@ class CoralNeedleProcessInstance implements CoralNeedleInstance {
       pending.reject(Object.assign(new Error(message), { code: 'INTERNAL' }));
     }
   }
-}
-
-function defaultProcessScript(): string {
-  const dist = path.resolve(process.cwd(), 'dist', 'daemon', 'vector-store', 'process-entry.js');
-  if (fs.existsSync(dist)) return dist;
-  const source = fileURLToPath(new URL('./process-entry.ts', import.meta.url));
-  if (fs.existsSync(source)) return source;
-  return fileURLToPath(import.meta.url);
-}
-
-function processExecArgv(): string[] {
-  return process.execArgv.filter((arg) => arg === '--import' || arg === 'tsx' || arg.endsWith('/tsx'));
 }

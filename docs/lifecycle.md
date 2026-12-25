@@ -50,6 +50,11 @@ If proof does not arrive, the successor uses bounded termination: `SIGTERM`, wai
 `SIGKILL`, wait again. Immediately before signalling a same-protocol WEDGED predecessor, the successor
 rechecks Heartbeat/pulse and aborts if the predecessor recovered.
 
+Only Linux gives an authoritative start identity. Elsewhere the pid could belong to an unrelated
+process, so the successor never signals it: it waits the bounded grace period for a reaped marker, logs
+if none arrives, and continues. Both models can then be resident until the predecessor finishes
+draining.
+
 Dense model CPU use is also part of the lifecycle contract. The daemon resolves one ONNX execution
 policy at startup (`intra_op = max(1, cores - 1)`, `inter_op = 1`, override
 `OPTSIDIAN_SEARCH_ONNX_INTRA_OP_THREADS`) so one core remains available for the event loop, Heartbeat,
@@ -90,6 +95,14 @@ the path carries a per-incarnation nonce (`socketPathForOwner(runtimeDir, desire
 from `XDG_RUNTIME_DIR` else `os.tmpdir()/optsidian-<uid>`), so incarnations never contend for one path.
 The owner-record _file_ name is still deterministic per slot, so clients find it and read the live
 `owner.socketPath` from it — they never recompute the socket path to connect.
+
+On Windows the address is a named pipe instead of a socket file (`socketPathForOwner` is the only place
+that decides). Pipe names are machine-global, so the name includes a hash of the runtime directory. A
+pipe disappears with its process, so there is no stale file to unlink or sweep there.
+
+Every Node process and worker that optsidian starts from its own code runs a file located beside the
+running module (`src/entry-scripts.ts`), never one from the working directory. The CLI and the MCP server
+therefore start the same daemon, unless `OPTSIDIAN_SEARCH_DAEMON_BINARY` overrides it.
 
 The single dispatcher preserves the method-level capability split:
 
@@ -275,17 +288,21 @@ rejected at the daemon boundary by `DenseSearchStoreService.resolveRetrieveOrigi
 `embedding.devicePolicy` by `embeddingDevice` / `normalizeSearchRuntimeProfile` and copied into worker
 env as `OPTSIDIAN_SEARCH_MODEL_DEVICE` by `envForSearchRuntimeProfile`. The default is `auto`.
 
+Vector search is off by default (`embedding.provider` is `none`): the snapshot store publishes lexical
+editions only, `retrieve` rejects vector requests, and no model or engine is downloaded. The model and
+vector sections here apply once `OPTSIDIAN_SEARCH_EMBEDDING_PROVIDER` names a provider.
+
 - **`cpu`**: always requests the CPU provider and does not run the VRAM/free-memory probe
   (`deviceLoadPolicyForPayload`; `ModelSessionLifecycle.pickLoadDevice`).
-- **`gpu`**: requests CUDA on Linux/Windows or CoreML on macOS (`executionProviderForDevice`) with ONNX
+- **`gpu`**: requests CUDA on Linux, DirectML on Windows, or CoreML on macOS (`gpuExecutionProvider`) with ONNX
   CPU fallback disabled (`providerForPayload`; `LocalOnnxProvider.allowCpuFallback`). If the GPU session
-  cannot be created because CUDA/cuDNN/CoreML is unavailable, memory is exhausted, or the execution
+  cannot be created because CUDA/cuDNN/DirectML/CoreML is unavailable, memory is exhausted, or the execution
   provider fails, `ModelSessionLifecycle.startLoadWithFallback` raises `MODEL_DEVICE_UNAVAILABLE` via
   `modelDeviceUnavailableError` and never falls back to CPU. The failed provider is closed before the
   error escapes (`providerSessionForPayload`), so no resident CPU or partial GPU session is left behind.
 - **`auto`**: runs a real free-memory probe and compares `freeBytes` with the model descriptor's
   conservative `requiredVramBytes * 1.5` estimate (pending empirical peak-VRAM measurement)
-  (`deviceLoadPolicyForPayload`; `ModelSessionLifecycle.pickLoadDevice`). Linux probes free GPU memory
+  (`deviceLoadPolicyForPayload`; `ModelSessionLifecycle.pickLoadDevice`). Linux and Windows probe free GPU memory
   through `nvidia-smi --query-gpu=memory.free`; macOS uses `os.freemem()` as the unified-memory RAM
   proxy; other platforms report zero (`embeddingVramProbe`). Auto chooses GPU only when the
   headroom check passes; otherwise it starts on CPU. A probe shortfall keeps CPU until
@@ -294,9 +311,9 @@ env as `OPTSIDIAN_SEARCH_MODEL_DEVICE` by `envForSearchRuntimeProfile`. The defa
   (`now() + VRAM_PROBE_TTL_MS`).
 
 The embedding pool is device-tagged. For local ONNX, slot 0 is the GPU accelerator (CUDA on
-Linux/Windows, CoreML on macOS) and slot 1 is the CPU fallback. CUDA receives
-`{ name:"cuda", deviceId }`, with `OPTSIDIAN_SEARCH_CUDA_DEVICE_ID` selecting the CUDA device; CoreML
-and CPU ignore the CUDA id. `embeddingSlotPlan` clamps local ONNX worker count to at least 2, so
+Linux, DirectML on Windows, CoreML on macOS) and slot 1 is the CPU fallback. CUDA receives
+`{ name:"cuda", deviceId }`, with `OPTSIDIAN_SEARCH_CUDA_DEVICE_ID` selecting the CUDA device; CoreML,
+DirectML, and CPU ignore the CUDA id. `embeddingSlotPlan` clamps local ONNX worker count to at least 2, so
 `OPTSIDIAN_SEARCH_EMBEDDING_WORKERS=1` still creates the GPU + CPU-fallback pair; values above 2 create
 extra CPU worker threads that current scheduler dispatch does not target because
 `EmbeddingWorkerPool.encodeGpu` and `EmbeddingWorkerPool.encodeCpuFallback` only address the GPU and
@@ -393,7 +410,7 @@ may pay load/probe cost before later demand uses the GPU again.
 | Encode deadline           | `60_000` ms                                                      | `OPTSIDIAN_SEARCH_MODEL_ENCODE_DEADLINE_MS`, `worker-entry.ts` |
 | VRAM headroom multiplier  | `1.5×`                                                           | `lifecycle.ts`                                                 |
 | VRAM probe / retry window | Real free memory, cached/throttled for `60_000` ms               | `vram-probe.ts`; `lifecycle.ts`; `embed-scheduler.ts`          |
-| GPU execution provider    | CUDA on Linux/Windows, CoreML on macOS                           | `pools.ts`; `worker-entry.ts`; `local-onnx.ts`                 |
+| GPU execution provider    | CUDA on Linux, DirectML on Windows, CoreML on macOS              | `pools.ts`; `worker-entry.ts`; `local-onnx.ts`                 |
 | Embedding workers         | local ONNX clamps to >=2; only GPU + CPU fallback slots dispatch | `embeddingSlotPlan`; `encodeGpu`; `encodeCpuFallback`          |
 | Bulk token budget         | `8192` tokens by default                                         | `DEFAULT_EMBEDDING_TOKEN_BUDGET`, `snapshot-store.ts`          |
 
@@ -581,7 +598,8 @@ deliberately outside this lane (see the GC section).
   the active snapshot is a reusable base** (`reusableBaseForSnapshot`: index identity tuple _and_
   base-reuse implementation identity both match), reusing untouched partitions' segment bytes and
   re-parsing only the affected partitions; on an identity mismatch or an absent/invalid base it does a full
-  rebuild (recording an `incrementalFallbackReason`).
+  rebuild (recording an `incrementalFallbackReason`). The implementation identity hashes the built
+  `optsidian` bundle; a daemon run from source has none and always rebuilds in full.
 - **`publishSaveSnapshot`**: save-on-write entrypoint. It runs the same incremental-with-full-fallback
   rebuild as refresh, but tags embedding work with the scheduler `save` lane and prepares dense
   publication for the new corpus revision. It passes `useActiveBase: true` on the queued intent; the
@@ -686,17 +704,17 @@ being a hash over projected vectors, so identical corpora yield an identical gen
 
 ### coral-needle runtime artifact lifecycle
 
-The native vector index is `coral-needle` (`CORAL_NEEDLE_VERSION = "v0.2.0"`,
+The native vector index is `coral-needle` (`CORAL_NEEDLE_VERSION = "v0.3.0"`,
 `vector-store/artifact.ts:10`). `ensureCoralNeedleBinding` (`artifact.ts:124`):
 
 - Honors `OPTSIDIAN_CORAL_NEEDLE_BINDING` as an explicit path override (`artifact.ts:128-132`).
 - Otherwise resolves the platform/arch release asset and downloads it from GitHub releases via
   `net/github.ts` `downloadFileStreaming(..., { sendAuth: false })` (`artifact.ts:8, 191-194`).
-- **Verifies SHA256 + exact size twice**: the archive (`verifyArchiveData`, `:308-315`) and the
-  extracted `.node` binding (`verifyBindingData`, `:317-324`), against hard-coded per-asset digests
-  (`RELEASE_ASSETS`, `:51-102`). Install is atomic (temp dir → rename) under a 30 s directory lock
+- **Verifies SHA256 + exact size twice**: the archive (`verifyArchiveData`) and every extracted file
+  (`verifyFileData`), against hard-coded per-asset digests (`RELEASE_ASSETS`). On Windows those files are
+  the `.node` binding and the `duckdb.dll` it loads. Install is atomic (temp dir → rename) under a 30 s directory lock
   (`CORAL_NEEDLE_INSTALL_TIMEOUT_MS`, `:14, 164`).
-- Cached at `<cacheRoot>/coral-needle/v0.2.0/<platform>-<arch>/coral-needle.node` beside a manifest
+- Cached at `<cacheRoot>/coral-needle/v0.3.0/<platform>-<arch>/coral-needle.node` beside a manifest
   (`artifact.ts:147-153, 202-206`).
 
 Each `CoralNeedleInstance` runs as a **forked subprocess** (`process-instance.ts:83-87`) that lazily

@@ -83,6 +83,7 @@ const COMMAND_HELP: Record<ImplementedCommand, CommandHelp> = {
       { name: 'format=text|json', description: 'Output format (default: text)' },
     ],
     notes: [
+      'Vector search is off by default; OPTSIDIAN_SEARCH_EMBEDDING_PROVIDER=local-onnx turns it on. Until then, retrieval=vector and retrieval=hybrid fail.',
       'Search is CLI-only. Use MCP command_map for routing and CLI help discovery.',
       'A positional query or query= is required unless tag= is provided.',
       'field= is only valid when a query is present.',
@@ -93,7 +94,7 @@ const COMMAND_HELP: Record<ImplementedCommand, CommandHelp> = {
     ],
   },
   similarity: {
-    summary: 'Retrieve-backed note and text similarity',
+    summary: 'Retrieve-backed note and text similarity (off by default)',
     usage: [
       'optsidian similarity mode=left left=<path>|left-text=<text|@file> [path=<dir|file>] [top-k=<n>] [min-score=<0..1>] [model=<id>] [format=text|json]',
       'optsidian similarity mode=pair left=<path> right=<path> [min-score=<0..1>] [model=<id>] [format=text|json]',
@@ -123,6 +124,7 @@ const COMMAND_HELP: Record<ImplementedCommand, CommandHelp> = {
       { name: 'format=text|json', description: 'Output format (default: text)' },
     ],
     notes: [
+      'Vector search is off by default; OPTSIDIAN_SEARCH_EMBEDDING_PROVIDER=local-onnx turns it on. Until then, every similarity request fails.',
       'Similarity is CLI-only and is backed by the daemon Retrieve path over the active lexical corpus plus optional dense generation.',
       'mode=left left-text=... uses origin=text: when dense cannot contribute it returns lexical fallback with a dense signal instead of index-not-ready.',
       'mode=left left=<path> and mode=pair use stored vectors; absent source vectors return soft index-not-ready/source-vector-missing and do not load the model.',
@@ -330,13 +332,13 @@ const COMMAND_HELP: Record<ImplementedCommand, CommandHelp> = {
     ],
   },
   update: {
-    summary: 'Update or repair the managed Optsidian install',
-    usage: ['optsidian update'],
-    options: [],
+    summary: 'Update Optsidian to the latest or a given release',
+    usage: ['optsidian update', 'optsidian update check', 'optsidian update version=<tag>'],
+    options: [{ name: 'version=<tag>', description: 'Install this release instead of the latest one' }],
     notes: [
       'update is CLI-only.',
-      'Managed updates require an install manifest created by scripts/install.sh.',
-      'Run optsidian update at any time. It installs newer releases and repairs the current release when needed.',
+      'It verifies the release attestation with the GitHub CLI (gh), stops the search daemon, and installs the package with npm.',
+      'Reconnect MCP clients afterwards; running servers keep the old version. To repair an install, install the package again.',
     ],
   },
   'plugin:install': {
@@ -507,7 +509,7 @@ function appendTopLevelVaultSelection(lines: string[]): void {
     '  vault-path=<path>   Fixed vault root for Optsidian-implemented commands',
     '  vault=<name>        Obsidian vault name resolved through native CLI',
     '  OPTSIDIAN_VAULT_PATH=<path> Fixed vault root for Optsidian-implemented commands',
-    "  Native passthrough uses the active Obsidian window's vault.",
+    "  Without vault=, native passthrough uses the active Obsidian window's vault.",
   );
 }
 

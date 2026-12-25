@@ -48,11 +48,7 @@ async function dispatch(type: string, payload: Record<string, unknown>): Promise
     return needle.searchVector(payload.queryVector as never, numberPayload(payload, 'candidateK'));
   }
   if (type === 'getStats') return needle.getStats?.() ?? {};
-  if (type === 'close') {
-    await needle.close();
-    process.disconnect?.();
-    return undefined;
-  }
+  if (type === 'close') return needle.close();
   throw Object.assign(new Error(`unsupported coral-needle process job: ${type}`), { code: 'BAD_REQUEST' });
 }
 

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { ensurePrivateDirSync } from '../core/private-path.js';
@@ -39,6 +40,7 @@ import {
   createOwnerRecord,
   createOwnerRegistry,
   currentUid,
+  randomSocketNonce,
   defaultSearchDaemonBinaryPath,
   defaultSearchDaemonRuntimeDir,
   discoverDaemonPredecessors,
@@ -1047,15 +1049,15 @@ export function createSearchDaemonIdleIsolationHarnessForTests(options: {
     incarnationId: randomIncarnationId(),
     binaryVersion: 'test-binary',
     pid: process.pid,
-    socketPath: `/tmp/optsidian-search-daemon-test-${process.pid}-${Math.random().toString(16).slice(2)}.sock`,
+    socketPath: path.join(os.tmpdir(), `optsidian-search-daemon-test-${process.pid}-${randomSocketNonce()}.sock`),
     startedAt: new Date().toISOString(),
   };
   let currentOwner: OwnerRecord | undefined = owner;
   let currentPulse: OwnerPulse | undefined;
   let removed = false;
   const registry: OwnerRegistry = {
-    runtimeDir: '/tmp',
-    ownerPath: '/tmp/optsidian-search-daemon-test.owner',
+    runtimeDir: os.tmpdir(),
+    ownerPath: path.join(os.tmpdir(), 'optsidian-search-daemon-test.owner'),
     readOwner: () => currentOwner,
     writeOwner: (record) => {
       currentOwner = record;
@@ -1099,6 +1101,10 @@ export function hasReapingProofForTests(input: {
   token: ProcessToken;
 }): boolean {
   return hasReapingProof(input as SupersessionTarget);
+}
+
+export function reapSupersessionTargetForTests(target: SupersessionTarget, env: NodeJS.ProcessEnv): Promise<void> {
+  return reapSupersessionTarget(target, env);
 }
 
 export function reapingSignalPlanForTests(input: {
@@ -1352,10 +1358,15 @@ async function reapSupersessionTarget(target: SupersessionTarget, env: NodeJS.Pr
 async function terminateWithVerifiedProof(target: SupersessionTarget, env: NodeJS.ProcessEnv): Promise<void> {
   if (await waitForReapingProof(target, 0, env)) return;
   if (!processStartIdIsAuthoritative(target.token.startId)) {
+    // Outside Linux the pid may already belong to an unrelated process, so it must not be signalled.
+    // A responsive predecessor drains by itself once superseded. A hung one keeps its memory, which is
+    // better than blocking this daemon from loading its embedding model for as long as it lives.
     if (await waitForReapingProof(target, reapingRpcGraceMs(env), env)) return;
-    throw Object.assign(new Error('cannot terminate predecessor with unverified process start identity'), {
-      code: 'SEARCH_DAEMON_UNAVAILABLE',
-    });
+    logSearchDaemonProcessError(
+      'predecessor teardown is unproven; continuing',
+      new Error(`no verified start identity for pid ${target.token.pid}`),
+    );
+    return;
   }
   if (!target.sigtermSent) {
     if (!predecessorIdentityStillMatches(target)) {

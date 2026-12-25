@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
+import { writeFakeExecutable } from './helpers/fake-executable.mjs';
 
 const repoRoot = process.cwd();
 
@@ -69,9 +70,7 @@ fs.writeFileSync(output, JSON.stringify({
   }
 }, null, 2) + "\\n");
 `;
-  fs.writeFileSync(fakeUv, script);
-  fs.chmodSync(fakeUv, 0o755);
-  return fakeUv;
+  return writeFakeExecutable(fakeUv, script);
 }
 
 function runIrGenerator(args) {

@@ -1,5 +1,3 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import { createDaemonPools, type DaemonPools, type DaemonPoolsStats } from './pools.js';
 import {
   SEARCH_DAEMON_DEFAULT_MUTATION_DEADLINE_MS,
@@ -42,6 +40,7 @@ import {
   type VaultDirtyMark,
 } from './vector-store/watcher.js';
 import type { CurrentWriterToken, TenancyFenceProvider } from '../core/lifecycle/conditional-commit.js';
+import { canonicalPathOrResolved } from '../canonical-path.js';
 
 export type ProfileRuntimeStatus = {
   profileHash: string;
@@ -176,6 +175,7 @@ export class ProfileRuntime {
     const settings = settingsForSearchRuntimeProfile(normalized);
     const pools = await createDaemonPools(env, settings, { embedding: embedScheduler.embedding });
     const vectorPool = embedScheduler.vectorManager;
+    const denseEnabled = normalized.embedding.provider !== 'none';
     const embeddingProvider =
       normalized.embedding.provider === 'deterministic-hash'
         ? new DeterministicHashProvider()
@@ -204,6 +204,7 @@ export class ProfileRuntime {
       searchSettings: normalized.index,
       partitionBits: normalized.index.partitionBits,
       vectorPool,
+      denseEnabled,
       publisherRegistry,
       reclamationAuthority,
       tenancyFence: options.tenancyFence,
@@ -248,6 +249,7 @@ export class ProfileRuntime {
         searchSettings: normalized.index,
         settings,
         env,
+        denseEnabled,
         onnxExecutionPolicy,
         devicePolicy: normalized.embedding.devicePolicy,
       },
@@ -271,7 +273,7 @@ export class ProfileRuntime {
   }
 
   startSaveWatcherForVault(vaultRoot: string): void {
-    const canonicalVaultRoot = canonicalRuntimeVault(vaultRoot);
+    const canonicalVaultRoot = canonicalPathOrResolved(vaultRoot);
     if (this.saveWatchers.has(canonicalVaultRoot)) return;
     const options: VaultChangeProducerOptions = {
       vaultRoot: canonicalVaultRoot,
@@ -286,7 +288,7 @@ export class ProfileRuntime {
   }
 
   stopSaveWatcherForVault(vaultRoot: string): void {
-    const canonicalVaultRoot = canonicalRuntimeVault(vaultRoot);
+    const canonicalVaultRoot = canonicalPathOrResolved(vaultRoot);
     const watcher = this.saveWatchers.get(canonicalVaultRoot);
     if (!watcher) return;
     watcher.close();
@@ -592,7 +594,7 @@ function slotDeviceIdentity(slotDevice: unknown):
   if (!slotDevice || typeof slotDevice !== 'object') return undefined;
   const kind = 'kind' in slotDevice ? (slotDevice as { kind?: unknown }).kind : undefined;
   if (kind === 'cpu') return { kind: 'cpu', deviceId: 'cpu', executionProvider: 'cpu' };
-  if (kind === 'coreml') return { kind: 'gpu', deviceId: 'coreml', executionProvider: 'coreml' };
+  if (kind === 'coreml' || kind === 'dml') return { kind: 'gpu', deviceId: kind, executionProvider: kind };
   if (kind === 'cuda') {
     const rawDeviceId = 'deviceId' in slotDevice ? (slotDevice as { deviceId?: unknown }).deviceId : undefined;
     const deviceId = Number.isInteger(rawDeviceId) ? Number(rawDeviceId) : 0;
@@ -845,14 +847,5 @@ function rememberCancelled(cancelled: Set<string>, cancellationId: string): void
     const oldest = cancelled.values().next();
     if (oldest.done) break;
     cancelled.delete(oldest.value);
-  }
-}
-
-function canonicalRuntimeVault(vaultRoot: string): string {
-  const resolved = path.resolve(vaultRoot);
-  try {
-    return fs.realpathSync(resolved);
-  } catch {
-    return resolved;
   }
 }

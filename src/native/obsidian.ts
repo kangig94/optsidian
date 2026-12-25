@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { RuntimeError } from '../errors.js';
 import { runObsidianSync } from './launcher.js';
+import { canonicalPath } from '../canonical-path.js';
 
 export { runObsidianSync, shouldRefreshObsidianLaunch } from './launcher.js';
 
@@ -56,7 +57,7 @@ export function listObsidianCommands(env: NodeJS.ProcessEnv = process.env): stri
 
 export function resolveObsidianVaultRoot(options: { vault?: string; env?: NodeJS.ProcessEnv } = {}): string {
   const argv = ['vault', 'info=path'];
-  if (options.vault) argv.push(`vault=${options.vault}`);
+  if (options.vault !== undefined) argv.push(`vault=${options.vault}`);
 
   const result = captureObsidian(argv, options.env);
   if (result.status !== 0) {
@@ -67,6 +68,10 @@ export function resolveObsidianVaultRoot(options: { vault?: string; env?: NodeJS
   const root = result.stdout.trim();
   if (!root) {
     throw new RuntimeError('Obsidian returned an empty vault path');
+  }
+  // An unknown vault name is reported on stdout with exit code 0.
+  if (root === 'Vault not found.') {
+    throw new RuntimeError(`Obsidian vault not found: ${options.vault}`);
   }
   return resolveVaultPathInput(root);
 }
@@ -114,7 +119,7 @@ export function resolveVaultPathInput(input: string): string {
   if (!fs.statSync(resolved).isDirectory()) {
     throw new RuntimeError(`Vault path is not a directory: ${input}`);
   }
-  return fs.realpathSync(resolved);
+  return canonicalPath(resolved);
 }
 
 function obsidianConfigPaths(env: NodeJS.ProcessEnv): string[] {
@@ -168,7 +173,7 @@ function dedupeDiscoveredVaults(vaults: readonly ObsidianVaultDiscoveryEntry[]):
   for (const vault of vaults) {
     let key: string;
     try {
-      key = fs.realpathSync(vault.path);
+      key = canonicalPath(vault.path);
     } catch {
       key = path.resolve(vault.path);
     }

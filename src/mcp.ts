@@ -2,11 +2,15 @@
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { RuntimeError, isCliError } from './errors.js';
 import { recordVaultAccess } from './core/vault-access.js';
-import { createSearchDaemonClient } from './daemon/client.js';
+import { createSearchDaemonClient, stopSearchDaemon } from './daemon/client.js';
 import { mcpHelpText, parseMcpArgs } from './mcp/config.js';
+import { registerMcpServer, unregisterMcpServer } from './mcp/registration.js';
 import { createOptsidianMcpServer } from './mcp/server.js';
 import { resolveObsidianVaultRoot, resolveVaultPathInput } from './native/obsidian.js';
 import { OPTSIDIAN_VERSION } from './version.js';
+
+// Windows would otherwise run a `git.exe` or `gh.exe` lying in the working directory before the one on PATH.
+process.env.NoDefaultCurrentDirectoryInExePath = '1';
 
 async function main(): Promise<void> {
   const config = parseMcpArgs(process.argv.slice(2));
@@ -16,6 +20,21 @@ async function main(): Promise<void> {
   }
   if (config.version) {
     process.stdout.write(`${OPTSIDIAN_VERSION}\n`);
+    return;
+  }
+
+  if (config.action === 'register') {
+    const vaultPath = config.vaultPath ? resolveVaultPathInput(config.vaultPath) : undefined;
+    const { report, failed } = registerMcpServer(vaultPath);
+    process.stdout.write(report);
+    if (failed) process.exitCode = 1;
+    return;
+  }
+  if (config.action === 'unregister') {
+    const { report, failed } = unregisterMcpServer();
+    process.stdout.write(report);
+    if (failed) process.exitCode = 1;
+    await stopSearchDaemon();
     return;
   }
 

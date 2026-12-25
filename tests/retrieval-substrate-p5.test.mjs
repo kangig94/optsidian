@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import test, { afterEach } from 'node:test';
+import { ipcAddress } from './helpers/ipc-address.mjs';
 
 import { parseArgs } from '../src/cli/args.ts';
 import {
@@ -1342,9 +1343,9 @@ void [badRequestLoadVault, badRequestRebuild, badRequestRefresh, badRequestCompa
   fs.writeFileSync(typeTestPath, source);
   try {
     const result = spawnSync(
-      'npx',
+      process.execPath,
       [
-        'tsc',
+        path.join('node_modules', 'typescript', 'bin', 'tsc'),
         '--noEmit',
         '--target',
         'ES2022',
@@ -1400,7 +1401,7 @@ test('AC8 daemon ownership is a single socket with method-layer capabilities', (
 
 test('AC9 query socket has no mutating side effects', async () => {
   const root = tempRoot();
-  const socketPath = path.join(root, 'query.sock');
+  const socketPath = ipcAddress(root, 'query.sock');
   const forbidden = [];
   const runtime = {
     async retrieve() {

@@ -439,7 +439,7 @@ test('local ONNX close serializes concurrent callers during session creation', a
 
 test('AC13 P6 README documents Linux GPU requirements and graceful CPU fallback', () => {
   const readme = fs.readFileSync(path.join(process.cwd(), 'README.md'), 'utf8');
-  assert.match(readme, /Dense Search GPU Runtime/);
+  assert.match(readme, /Vector Search \(Off By Default\)/);
   assert.match(readme, /CUDA 12\.x/);
   assert.match(readme, /cuDNN 9/);
   assert.match(readme, /cudnn9-cuda-12/);

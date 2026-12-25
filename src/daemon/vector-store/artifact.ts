@@ -7,8 +7,9 @@ import { installArtifact } from '../../core/lifecycle/artifact-install.js';
 import { ensureExistingPrivateFileSync, ensurePrivateDirSync, writePrivateFileSync } from '../../core/private-path.js';
 import { RuntimeError } from '../../errors.js';
 import { downloadFileStreaming } from '../../net/github.js';
+import { replaceByRenameSync } from '../../replace-by-rename.js';
 
-const CORAL_NEEDLE_VERSION = 'v0.2.0';
+const CORAL_NEEDLE_VERSION = 'v0.3.0';
 const CORAL_NEEDLE_RELEASE_BASE_URL = `https://github.com/kangig94/coral-needle/releases/download/${CORAL_NEEDLE_VERSION}`;
 const CORAL_NEEDLE_MANIFEST = 'optsidian-coral-needle.json';
 const CORAL_NEEDLE_BINDING = 'coral-needle.node';
@@ -18,6 +19,8 @@ type CoralNeedlePlatform = 'darwin' | 'linux' | 'win32';
 export type CoralNeedleArch = 'amd64' | 'arm64';
 type CoralNeedleArchiveType = 'tar.gz' | 'zip';
 
+type CoralNeedleFile = { path: string; size: number; sha256: string };
+
 export type CoralNeedleReleaseAsset = {
   platform: CoralNeedlePlatform;
   arch: CoralNeedleArch;
@@ -25,8 +28,8 @@ export type CoralNeedleReleaseAsset = {
   name: string;
   size: number;
   sha256: string;
-  bindingSize: number;
-  bindingSha256: string;
+  /** Every archive entry the binding needs beside it. */
+  files: readonly CoralNeedleFile[];
 };
 
 type CoralNeedleManifest = {
@@ -37,7 +40,7 @@ type CoralNeedleManifest = {
   assetName: string;
   assetSha256: string;
   installedAt: string;
-  files: Array<{ path: string; size: number; sha256: string }>;
+  files: readonly CoralNeedleFile[];
 };
 
 export type CoralNeedleEnsureOptions = {
@@ -53,51 +56,81 @@ const RELEASE_ASSETS: readonly CoralNeedleReleaseAsset[] = [
     platform: 'darwin',
     arch: 'amd64',
     archiveType: 'tar.gz',
-    name: 'coral-needle-v0.2.0-darwin-amd64.tar.gz',
-    size: 16_013_479,
-    sha256: 'e01ec9e9eb9513e3ecbc99345235b04c6797b882e736b4178cb9fb42abdda451',
-    bindingSize: 59_379_968,
-    bindingSha256: '35978c08dcda03ba8b555c1ebbb456d7307324d7c7a4e947b6173a7db6f99ff4',
+    name: 'coral-needle-v0.3.0-darwin-amd64.tar.gz',
+    size: 16_049_790,
+    sha256: '084175288c696d64838a606cd504fdd57b5470bf0340e4316f3b662616623b2b',
+    files: [
+      {
+        path: CORAL_NEEDLE_BINDING,
+        size: 59_462_512,
+        sha256: '53f6ba78e212936ba507a84d3b0fc60da872102d478ba89b297b1b49b6ca1c39',
+      },
+    ],
   },
   {
     platform: 'darwin',
     arch: 'arm64',
     archiveType: 'tar.gz',
-    name: 'coral-needle-v0.2.0-darwin-arm64.tar.gz',
-    size: 13_288_044,
-    sha256: 'f36aaf6948178848119a96c3a4b66d83cf3a6fa482ac6886688c3f4fdb6bdba0',
-    bindingSize: 49_065_312,
-    bindingSha256: 'f1d4a9c728902d39d2160490918278a369c9fdeec31a1e0e808db710a46d074e',
+    name: 'coral-needle-v0.3.0-darwin-arm64.tar.gz',
+    size: 13_737_009,
+    sha256: 'e2c7a60b06408237245a410b0b71727bbf2eb084fbf0ebcfbeaf443740e89b5c',
+    files: [
+      {
+        path: CORAL_NEEDLE_BINDING,
+        size: 50_333_888,
+        sha256: '88abd89f450cec0a4b7078672e6efe2a5b309b747d739bfddd6eb8fc14a7c00d',
+      },
+    ],
   },
   {
     platform: 'linux',
     arch: 'amd64',
     archiveType: 'tar.gz',
-    name: 'coral-needle-v0.2.0-linux-amd64.tar.gz',
-    size: 21_133_478,
-    sha256: '0b7c2ffa40b2e5c82c5bedc0809209cacd2081a4ae56a40556ab84ea68d0f7bb',
-    bindingSize: 68_473_184,
-    bindingSha256: 'd4006424a9976fd28f96aa13fba00d275261890307a069f683932dceae531e78',
+    name: 'coral-needle-v0.3.0-linux-amd64.tar.gz',
+    size: 21_169_005,
+    sha256: '53572ce9d23278afe293715a8deacb685b3a12bd5bc4ce06d6512bc2763d67f5',
+    files: [
+      {
+        path: CORAL_NEEDLE_BINDING,
+        size: 68_557_648,
+        sha256: '843ef4700b6859e286c41c4056e9ca78fd47210142ca229a726b0942d371a2fc',
+      },
+    ],
   },
   {
     platform: 'linux',
     arch: 'arm64',
     archiveType: 'tar.gz',
-    name: 'coral-needle-v0.2.0-linux-arm64.tar.gz',
-    size: 17_811_683,
-    sha256: '62f71aa110de299edee1808af797ecf3af9e3187376f6db5ecbce3bdedea4f87',
-    bindingSize: 57_679_776,
-    bindingSha256: '9d44a720851d17d8e1e99db2e92bb5a7d6071fdbcb556c839c161c8e3c3c1a31',
+    name: 'coral-needle-v0.3.0-linux-arm64.tar.gz',
+    size: 17_846_777,
+    sha256: '4f7dba44e9c09195086f68827b5d66892c36797174bfed646d940f4b4e605098',
+    files: [
+      {
+        path: CORAL_NEEDLE_BINDING,
+        size: 57_752_784,
+        sha256: '835d4b3281a56dee6009ccfb157b9c79537d79ce82a1702f84af3050939c105b',
+      },
+    ],
   },
   {
     platform: 'win32',
     arch: 'amd64',
     archiveType: 'zip',
-    name: 'coral-needle-v0.2.0-win32-amd64.zip',
-    size: 12_990_936,
-    sha256: 'fb000834134b5d1d2ee4c8b158487f27ab35fef5e3f01fc18961d5fd384f8013',
-    bindingSize: 209_920,
-    bindingSha256: 'bf6e95198f286b9957f14dbca52d5e811ff189bb93b9f9009b03fe391be05f0d',
+    name: 'coral-needle-v0.3.0-win32-amd64.zip',
+    size: 13_507_667,
+    sha256: 'bdb58fe73953805e2d155e6d54a0969ed9b0609ca1ca73693f729581c94b0041',
+    files: [
+      {
+        path: CORAL_NEEDLE_BINDING,
+        size: 270_848,
+        sha256: 'bee6bcdb56fa6ef1101ce0bac72e2c76c31122e013de88fc5bef546a7b7076ed',
+      },
+      {
+        path: 'duckdb.dll',
+        size: 36_770_280,
+        sha256: '48e66b2454a7a0ec2c9b71c566deed97c78817704be5928e64a3cba8ba5cc668',
+      },
+    ],
   },
 ];
 
@@ -136,7 +169,7 @@ export async function ensureCoralNeedleBinding(
   const asset = options.asset ?? resolveCoralNeedleReleaseAsset(options.platform, options.arch);
   const targetDir = coralNeedleInstallDir(asset, env);
   const targetPath = path.join(targetDir, CORAL_NEEDLE_BINDING);
-  const cacheKey = `${targetPath}:${asset.bindingSha256}`;
+  const cacheKey = `${targetPath}:${asset.sha256}`;
   if (isCoralNeedleBindingInstalled(targetDir, asset)) return targetPath;
 
   const existing = inFlightInstalls.get(cacheKey);
@@ -175,7 +208,7 @@ async function installWithLock(
       installCoralNeedleBinding(stagingDir, asset, env, options.downloadFile ?? downloadFileStreaming),
     computeChecksum: (stagingDir) => {
       assertCoralNeedleBindingInstalled(stagingDir, asset);
-      return asset.bindingSha256;
+      return asset.sha256;
     },
     activate: (stagingDir, artifactDir) => {
       replaceArtifactDir(stagingDir, artifactDir);
@@ -197,9 +230,12 @@ async function installCoralNeedleBinding(
   });
   const archive = fs.readFileSync(archivePath);
   verifyArchiveData(asset, archive);
-  const binding = asset.archiveType === 'tar.gz' ? extractTarGzBinding(archive) : extractZipBinding(archive);
-  verifyBindingData(asset, binding);
-  writePrivateFileSync(path.join(tempDir, CORAL_NEEDLE_BINDING), binding, 'Optsidian coral-needle binding');
+  const extract = asset.archiveType === 'tar.gz' ? extractTarGzEntry : extractZipEntry;
+  for (const file of asset.files) {
+    const data = extract(archive, file.path);
+    verifyFileData(file, data);
+    writePrivateFileSync(path.join(tempDir, file.path), data, 'Optsidian coral-needle file');
+  }
   writePrivateFileSync(
     path.join(tempDir, CORAL_NEEDLE_MANIFEST),
     `${JSON.stringify(coralNeedleManifest(asset), null, 2)}\n`,
@@ -224,7 +260,7 @@ function isCoralNeedleBindingInstalled(targetDir: string, asset: CoralNeedleRele
 function replaceArtifactDir(stagingDir: string, artifactDir: string): void {
   ensurePrivateDirSync(path.dirname(artifactDir), 'Optsidian coral-needle artifact directory');
   fs.rmSync(artifactDir, { recursive: true, force: true });
-  fs.renameSync(stagingDir, artifactDir);
+  replaceByRenameSync(stagingDir, artifactDir);
 }
 
 function assertCoralNeedleBindingInstalled(targetDir: string, asset: CoralNeedleReleaseAsset): void {
@@ -247,11 +283,13 @@ function assertCoralNeedleBindingInstalled(targetDir: string, asset: CoralNeedle
   ) {
     throw new RuntimeError(`coral-needle manifest is invalid: ${manifestPath}`);
   }
-  const bindingPath = path.join(targetDir, CORAL_NEEDLE_BINDING);
-  if (!ensureExistingPrivateFileSync(bindingPath, 'Optsidian coral-needle binding')) {
-    throw new RuntimeError(`coral-needle binding is missing: ${bindingPath}`);
+  for (const file of asset.files) {
+    const filePath = path.join(targetDir, file.path);
+    if (!ensureExistingPrivateFileSync(filePath, 'Optsidian coral-needle file')) {
+      throw new RuntimeError(`coral-needle file is missing: ${filePath}`);
+    }
+    verifyFileData(file, fs.readFileSync(filePath));
   }
-  verifyBindingData(asset, fs.readFileSync(bindingPath));
 }
 
 function assertExplicitBinding(filePath: string): void {
@@ -276,13 +314,7 @@ function coralNeedleManifest(asset: CoralNeedleReleaseAsset): CoralNeedleManifes
     assetName: asset.name,
     assetSha256: asset.sha256,
     installedAt: new Date().toISOString(),
-    files: [
-      {
-        path: CORAL_NEEDLE_BINDING,
-        size: asset.bindingSize,
-        sha256: asset.bindingSha256,
-      },
-    ],
+    files: asset.files,
   };
 }
 
@@ -325,18 +357,16 @@ function verifyArchiveData(asset: CoralNeedleReleaseAsset, data: Buffer): void {
   }
 }
 
-function verifyBindingData(asset: CoralNeedleReleaseAsset, data: Buffer): void {
-  if (data.length !== asset.bindingSize) {
+function verifyFileData(file: CoralNeedleFile, data: Buffer): void {
+  if (data.length !== file.size) {
     throw new RuntimeError(
-      `coral-needle binding size mismatch for ${asset.platform}-${asset.arch}: expected ${asset.bindingSize}, got ${data.length}`,
+      `coral-needle file size mismatch for ${file.path}: expected ${file.size}, got ${data.length}`,
     );
   }
-  if (digestHex(data) !== asset.bindingSha256) {
-    throw new RuntimeError(`coral-needle binding sha256 mismatch for ${asset.platform}-${asset.arch}`);
-  }
+  if (digestHex(data) !== file.sha256) throw new RuntimeError(`coral-needle file sha256 mismatch for ${file.path}`);
 }
 
-function extractTarGzBinding(archive: Buffer): Buffer {
+function extractTarGzEntry(archive: Buffer, entryName: string): Buffer {
   let tar: Buffer;
   try {
     tar = zlib.gunzipSync(archive);
@@ -355,7 +385,7 @@ function extractTarGzBinding(archive: Buffer): Buffer {
     if (dataEnd > tar.length) {
       throw new RuntimeError(`coral-needle archive entry exceeds archive size: ${name}`);
     }
-    if (name === CORAL_NEEDLE_BINDING) {
+    if (name === entryName) {
       if (type !== '0' && type !== '\0') {
         throw new RuntimeError(`coral-needle archive entry is not a regular file: ${name}`);
       }
@@ -363,10 +393,10 @@ function extractTarGzBinding(archive: Buffer): Buffer {
     }
     offset = dataStart + Math.ceil(size / 512) * 512;
   }
-  throw new RuntimeError(`coral-needle archive is missing ${CORAL_NEEDLE_BINDING}`);
+  throw new RuntimeError(`coral-needle archive is missing ${entryName}`);
 }
 
-function extractZipBinding(archive: Buffer): Buffer {
+function extractZipEntry(archive: Buffer, entryName: string): Buffer {
   const centralDirectoryOffset = zipCentralDirectoryOffset(archive);
   let offset = centralDirectoryOffset;
   while (offset + 46 <= archive.length) {
@@ -382,12 +412,12 @@ function extractZipBinding(archive: Buffer): Buffer {
     const nameEnd = nameStart + nameLength;
     if (nameEnd > archive.length) throw new RuntimeError('coral-needle zip central directory is truncated');
     const name = archive.subarray(nameStart, nameEnd).toString('utf8');
-    if (name === CORAL_NEEDLE_BINDING) {
+    if (name === entryName) {
       return extractZipFileData(archive, localHeaderOffset, method, compressedSize, uncompressedSize);
     }
     offset = nameEnd + extraLength + commentLength;
   }
-  throw new RuntimeError(`coral-needle zip archive is missing ${CORAL_NEEDLE_BINDING}`);
+  throw new RuntimeError(`coral-needle zip archive is missing ${entryName}`);
 }
 
 function extractZipFileData(

@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import type { SearchAnalyzerIdentity } from '../../core/search/analyzer.js';
 import { canonicalValueBytes } from '../../core/search/segments/canonical.js';
+import { cliEntryScript } from '../../entry-scripts.js';
 
 const BASE_REUSE_IMPLEMENTATION_IDENTITY_SCHEMA_VERSION = 1;
 const TEST_ARTIFACT_ENV = 'OPTSIDIAN_SEARCH_DAEMON_BUILD_ARTIFACT_PATH';
@@ -18,12 +18,13 @@ export type BaseReuseImplementationIdentity = {
 export function computeBaseReuseImplementationIdentity(input: {
   analyzerIdentity: SearchAnalyzerIdentity;
   env?: NodeJS.ProcessEnv;
-  cwd?: string;
 }): BaseReuseImplementationIdentity {
   const env = input.env ?? process.env;
-  const artifactPath = daemonBuildArtifactPath(env, input.cwd ?? process.cwd());
-  if (!artifactPath) {
-    return { warning: 'daemon build artifact dist/optsidian is unavailable; base reuse disabled' };
+  const override = env[TEST_ARTIFACT_ENV]?.trim();
+  const artifactPath = override ? path.resolve(override) : cliEntryScript();
+  // A source entry file says nothing about the modules it imports, so only a build can vouch for reuse.
+  if (artifactPath.endsWith('.ts')) {
+    return { warning: 'daemon runs from source, not a build artifact; base reuse disabled' };
   }
   try {
     const artifactBytes = fs.readFileSync(artifactPath);
@@ -45,25 +46,6 @@ export function computeBaseReuseImplementationIdentity(input: {
       warning: `daemon build artifact ${artifactPath} could not be hashed; base reuse disabled: ${errorMessage(error)}`,
     };
   }
-}
-
-function daemonBuildArtifactPath(env: NodeJS.ProcessEnv, cwd: string): string | undefined {
-  const override = env[TEST_ARTIFACT_ENV]?.trim();
-  if (override) return path.resolve(cwd, override);
-
-  const argvBinary = process.argv[1] ? path.resolve(process.argv[1]) : undefined;
-  if (argvBinary && path.basename(argvBinary) === 'optsidian' && fs.existsSync(argvBinary)) {
-    return argvBinary;
-  }
-
-  const modulePath = fileURLToPath(import.meta.url);
-  if (path.basename(modulePath) === 'optsidian' && fs.existsSync(modulePath)) {
-    return modulePath;
-  }
-
-  const repoDist = path.resolve(cwd, 'dist', 'optsidian');
-  if (fs.existsSync(repoDist)) return repoDist;
-  return undefined;
 }
 
 function sha256(bytes: Uint8Array): string {

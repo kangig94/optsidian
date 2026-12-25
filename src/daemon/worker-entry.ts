@@ -2,7 +2,11 @@ import { isMainThread, parentPort, workerData, type TransferListItem } from 'nod
 import { analyzeSearchQuery } from '../core/search/analysis/query.js';
 import type { SearchTextAnalysisOptions } from '../core/search/analysis/query.js';
 import { resolveSearchAnalyzer, withSearchAnalyzerLease, type SearchAnalyzer } from '../core/search/analyzer.js';
-import { LocalOnnxProvider, type OnnxExecutionProvider } from '../core/search/dense/local-onnx.js';
+import {
+  gpuExecutionProvider,
+  LocalOnnxProvider,
+  type OnnxExecutionProvider,
+} from '../core/search/dense/local-onnx.js';
 import { DeterministicHashProvider } from '../core/search/dense/provider.js';
 import type { EmbeddingProvider } from '../core/search/dense/provider.js';
 import { ModelSessionLifecycle } from './model-session/lifecycle.js';
@@ -370,6 +374,7 @@ function deviceLoadPolicyForPayload(payload: ModelProviderPayload, context?: Wor
       return { mode: 'cpu' };
     case 'cuda':
     case 'coreml':
+    case 'dml':
       return { mode: 'gpu' };
   }
 }
@@ -440,12 +445,8 @@ export function workerEntryDeviceLoadForTests(
 }
 
 function executionProviderForDevice(device: ModelDevice, slotDevice?: DaemonWorkerSlotDevice) {
-  if (slotDevice?.kind === 'cpu') return 'cpu';
-  if (slotDevice?.kind === 'cuda') return 'cuda';
-  if (slotDevice?.kind === 'coreml') return 'coreml';
-  if (device === 'cpu') return 'cpu';
-  if (process.platform === 'darwin') return 'coreml';
-  return 'cuda';
+  if (slotDevice) return slotDevice.kind;
+  return device === 'cpu' ? 'cpu' : gpuExecutionProvider();
 }
 
 function actualDeviceForExecutionProvider(

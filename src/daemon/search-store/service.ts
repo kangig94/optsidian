@@ -114,6 +114,7 @@ export class DaemonSearchStoreService {
   private readonly rankingTuning: SearchRankingTuning;
   private readonly onnxExecutionPolicy: OnnxExecutionPolicy | undefined;
   private readonly devicePolicy: SearchModelDevicePolicy | undefined;
+  private readonly denseEnabled: boolean;
 
   constructor(
     store: DaemonSnapshotStore,
@@ -126,6 +127,7 @@ export class DaemonSearchStoreService {
       rankingTuning?: Partial<SearchRankingTuning>;
       settings?: OptsidianSettings;
       env?: NodeJS.ProcessEnv;
+      denseEnabled?: boolean;
       onnxExecutionPolicy?: OnnxExecutionPolicy;
       devicePolicy?: SearchModelDevicePolicy;
     } = {},
@@ -139,6 +141,7 @@ export class DaemonSearchStoreService {
     this.searchSettingsHash = indexAffectingSearchSettingsHash(this.searchSettings);
     this.onnxExecutionPolicy = options.onnxExecutionPolicy;
     this.devicePolicy = options.devicePolicy;
+    this.denseEnabled = options.denseEnabled ?? true;
     this.rankingTuning = normalizeRankingTuning(
       options.rankingTuning,
       options.settings ?? readOptsidianSettings(process.cwd(), options.env ?? process.env),
@@ -282,6 +285,14 @@ export class DaemonSearchStoreService {
   }
 
   async retrieve(payload: RetrieveRequestPayload, context: DaemonRequestContext): Promise<RetrieveResult> {
+    if (!this.denseEnabled && payload.retrieval !== 'lexical') {
+      throw Object.assign(
+        new Error(
+          'Vector search is off, so vector, hybrid, and similarity requests are unavailable. Use lexical search.',
+        ),
+        { code: 'BAD_REQUEST' },
+      );
+    }
     const readContextResult = await this.store.pinLexicalReadContext(payload.vault, snapshotContext(context));
     if (readContextResult.status !== 'ready') {
       return this.retrieveIndexNotReadyResult(payload, readContextResult.reason, coldRetrieveDenseSignal());

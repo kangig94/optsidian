@@ -4,7 +4,7 @@
 `optsidian` (CLI) and `optsidian-mcp` (an MCP server) — that sit on a single shell-independent
 core. The CLI and MCP adapters translate their respective transports into raw-string calls into
 `src/core/*`, which returns structured results. Search and similarity are served through one
-resident search daemon using a single protocol-v4 RPC socket, immutable lexical/retrieval snapshots,
+resident search daemon using a single protocol-v5 RPC socket, immutable lexical/retrieval snapshots,
 Kiwi Korean morphology worker pools, a process-scoped embed scheduler/model lifecycle, and one
 process-scoped vector generation manager for dense retrieval.
 
@@ -21,16 +21,16 @@ L3 adapters   CLI (src/cli.ts, src/cli/*)        MCP (src/mcp.ts, src/mcp/*)
                      \      all depend down only        /
 L2 core              CORE (src/core/*): read edit write apply-patch frontmatter
                      copy mkdir grep + search/* + kiwi/*   (raw-string in / structured out)
-L1 platform   native/* (Obsidian CLI + GUI)   net/github.ts   errors.ts / version.ts
-                                                  |
-                                         update/installer (uses net + native)
+L1 platform   native/* (Obsidian CLI + GUI)   net/github.ts   errors.ts / version.ts / entry-scripts.ts
+              external-tool.ts                    |
+                                         update/* (uses net + external-tool)
 ```
 
-| Layer                  | Modules                                                                | Role                                                                                                                                                                                                                                                                                                                                   |
-| ---------------------- | ---------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| L3 — adapters / daemon | `src/cli.ts`, `src/cli/*`, `src/mcp.ts`, `src/mcp/*`, `src/daemon/*`   | CLI and MCP translate their transports into core calls or daemon RPC calls; the search daemon owns snapshot serving, retrieval, indexing, worker pools, the process-scoped embed scheduler/vector manager, the single RPC socket, and status. CLI adapters also apply the native-first policy and delegate to the native Obsidian CLI. |
-| L2 — core              | `src/core/*` including `search/*` and `kiwi/*`                         | Shell-independent command layer shared by both adapters: raw-string in, structured out. Editing, frontmatter, search/indexing, Korean analysis.                                                                                                                                                                                        |
-| L1 — platform          | `src/native/*`, `src/net/github.ts`, `src/errors.ts`, `src/version.ts` | OS- and service-facing primitives: native Obsidian invocation + GUI launch, GitHub HTTP, error/exit-code types, version. `src/update/installer.ts` composes net + native for self-update.                                                                                                                                              |
+| Layer                  | Modules                                                                                                                                                                     | Role                                                                                                                                                                                                                                                                                                                                   |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| L3 — adapters / daemon | `src/cli.ts`, `src/cli/*`, `src/mcp.ts`, `src/mcp/*`, `src/daemon/*`                                                                                                        | CLI and MCP translate their transports into core calls or daemon RPC calls; the search daemon owns snapshot serving, retrieval, indexing, worker pools, the process-scoped embed scheduler/vector manager, the single RPC socket, and status. CLI adapters also apply the native-first policy and delegate to the native Obsidian CLI. |
+| L2 — core              | `src/core/*` including `search/*` and `kiwi/*`                                                                                                                              | Shell-independent command layer shared by both adapters: raw-string in, structured out. Editing, frontmatter, search/indexing, Korean analysis.                                                                                                                                                                                        |
+| L1 — platform          | `src/native/*`, `src/net/github.ts`, `src/errors.ts`, `src/version.ts`, `src/entry-scripts.ts`, `src/external-tool.ts`, `src/canonical-path.ts`, `src/replace-by-rename.ts` | OS- and service-facing primitives: native Obsidian invocation + GUI launch, GitHub HTTP, error/exit-code types, version. `src/update/*` composes net + `src/external-tool.ts` for self-update.                                                                                                                                         |
 
 ## Dependency Rules
 
@@ -57,7 +57,7 @@ L1 platform   native/* (Obsidian CLI + GUI)   net/github.ts   errors.ts / versio
 | `src/daemon/*`                              | L3 search-daemon adapter. Owns socket transport, snapshot-store MVCC/GC, worker pools, vault registry, request scheduler, and `EmbedScheduler`. Bump the RPC protocol version on breaking wire changes. No upward dependency on `src/cli/*` or `src/mcp/*`.                                 |
 | `src/cli/policy.ts`                         | The native-first policy table. Classify every new command (delegate / optimize / extend) and keep the table, its regression test, and the docs in sync.                                                                                                                                     |
 | `src/mcp/tools.ts`                          | MCP tool registration. zod input schemas and the `destructiveHint` / `openWorldHint` annotations must match real behavior.                                                                                                                                                                  |
-| `src/native/*`, `src/net/*`, `src/update/*` | Platform layer. No upward dependency on the adapters; no core dependency on these beyond the documented composition in `update/installer.ts`.                                                                                                                                               |
+| `src/native/*`, `src/net/*`, `src/update/*` | Platform layer. No upward dependency on the adapters; no core dependency on these.                                                                                                                                                                                                          |
 
 ## Extension-Point Catalog
 
@@ -93,7 +93,7 @@ native-delegated Optsidian commands. Keep this list synchronized with `MCP_TOOL_
 ## Daemon & Lifecycle State
 
 There is exactly **one** search daemon process. It is started by the shared daemon client, owns a
-single bind-backed protocol-v4 RPC socket, and serves multiple vaults. The bind is the tenancy commit:
+single bind-backed protocol-v5 RPC socket, and serves multiple vaults. The bind is the tenancy commit:
 the daemon writes its record only after `listen()` succeeds, with a monotonic `epoch` and random
 `incarnationId`. The daemon is resident until the no-request idle timer expires. The daemon constructs
 one process-scoped `EmbedScheduler`; for local ONNX it owns a device-tagged embedding pool with a GPU
@@ -108,18 +108,25 @@ scheduler, model, and vector owners.
 For the full runtime lifecycle — daemon birth/death, model session load/unload, per-mode request
 flow, and cache/index build/publish/GC — see [`lifecycle.md`](lifecycle.md).
 
-| Process       | Hidden verb       | Module                 | Transport & lifecycle                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| ------------- | ----------------- | ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Search daemon | `__search-daemon` | `src/daemon/server.ts` | Detached `node <bin> __search-daemon`; one Unix domain socket under the runtime search-daemon directory. The dispatcher exposes method-layer query capabilities (`Status`, `WaitReady`, `Search`, `Retrieve`) and control capabilities (`Status`, `WaitReady`, `LoadVault`, `Rebuild`, `Refresh`, `Compact`, `Clear`, `Prune`, `Shutdown`). CLI `search` uses `Search` for default lexical search and switches to `Retrieve` for vector/hybrid retrieval, while `explain` uses `Retrieve`. Mutating/work methods carry the current `incarnation`; stale incarnations are retryable lifecycle errors. The daemon owns snapshot MVCC, retrieval generations, worker pools, the process embed scheduler/vector manager, query caches, and loaded vault state. |
+| Process       | Hidden verb       | Module                 | Transport & lifecycle                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ------------- | ----------------- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Search daemon | `__search-daemon` | `src/daemon/server.ts` | Detached `node <bin> __search-daemon`; one Unix domain socket under the runtime search-daemon directory (a named pipe on Windows). The dispatcher exposes method-layer query capabilities (`Status`, `WaitReady`, `Search`, `Retrieve`) and control capabilities (`Status`, `WaitReady`, `LoadVault`, `Rebuild`, `Refresh`, `Compact`, `Clear`, `Prune`, `Shutdown`). CLI `search` uses `Search` for default lexical search and switches to `Retrieve` for vector/hybrid retrieval, while `explain` uses `Retrieve`. Mutating/work methods carry the current `incarnation`; stale incarnations are retryable lifecycle errors. The daemon owns snapshot MVCC, retrieval generations, worker pools, the process embed scheduler/vector manager, query caches, and loaded vault state. |
 
-**Install / update lifecycle.** `scripts/install.sh` installs a release and writes the manifest
-`~/.cache/optsidian/install.json`. `optsidian update` (`src/update/installer.ts`) fetches a release,
-verifies its SHA256 and version, installs atomically, and refreshes the MCP registration.
+**Install / update lifecycle.** A release is one npm package, `optsidian.tgz`, plus its attestation.
+npm owns the installed files, the commands on `PATH`, dependencies, and removal; there is no install
+manifest. `optsidian update` downloads the package, verifies the attestation with `gh`, stops the search
+daemon (it starts workers from the files being replaced), and runs `npm install --global` on the
+prefix that holds the running copy (`src/update/installer.ts`). `optsidian-mcp register` adds the server
+to the Claude and Codex CLIs (`src/mcp/registration.ts`).
 
 ## Search
 
 The search subsystem spans `src/core/search/*`, `src/daemon/search-store/*`, and
 `src/daemon/vector-store/*`.
+
+Vector search is off by default (embedding provider `none`): only the lexical index is built, and
+vector, hybrid, and similarity requests are rejected. The dense behavior below applies once
+`OPTSIDIAN_SEARCH_EMBEDDING_PROVIDER` names a provider.
 
 - **Snapshot identity is content-addressed.** The active corpus snapshot id is the hash of the
   canonical snapshot manifest. Retrieval snapshots add the retriever plan, embedding set, link

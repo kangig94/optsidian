@@ -361,6 +361,7 @@ function createRetrievalHarness(options = {}) {
     partitionBits: 1,
     profileHash: RETRIEVAL_PROFILE_HASH,
     vectorPool,
+    denseEnabled: options.denseEnabled,
     embeddingSetBuilder: createDeterministicEmbeddingSetBuilder(),
     snapshotBuilder: async (input) =>
       buildCanonicalSearchSnapshot({
@@ -376,7 +377,7 @@ function createRetrievalHarness(options = {}) {
     createAnalyzerPool(analyzer),
     createEmbeddingPool(),
     createSearchExecutionPool(),
-    { queryCacheSize: 8, searchSettings: { ngram: false }, env },
+    { queryCacheSize: 8, searchSettings: { ngram: false }, env, denseEnabled: options.denseEnabled },
   );
   return { root, vault, env, store, service, vectorPool };
 }
@@ -471,6 +472,40 @@ test('AC7 Test A P4 committed fresh generation serves search while staging build
   result.lease.release();
   heldBuild.resolve();
   await staging;
+  await pool.close();
+});
+
+test('a built generation is closed before its directory is published', async () => {
+  const paths = makeVectorPaths(tempRoot());
+  const spec = makeSpec();
+  const fake = createFakeCoralFactory();
+  const publishedAtClose = [];
+  const pool = new VectorGenerationPool({
+    factory: {
+      async create(input) {
+        const instance = await fake.factory.create(input);
+        return {
+          ...instance,
+          async close() {
+            if (input.role === 'staging')
+              publishedAtClose.push(fs.readdirSync(paths.generationsDir, { recursive: true }));
+            await instance.close();
+          },
+        };
+      },
+    },
+  });
+  fs.mkdirSync(paths.generationsDir, { recursive: true });
+
+  const built = await pool.buildStagingGeneration({
+    paths,
+    spec,
+    chunks: [makeChunk('a', [1, 0, 0], spec)],
+    generationId: 'gen-a',
+  });
+
+  assert.deepEqual(publishedAtClose, [[]]);
+  assert.equal(fs.existsSync(path.dirname(built.dbPath)), true);
   await pool.close();
 });
 
@@ -980,6 +1015,36 @@ test('AC11 P4 stronger equivalent: edition ledger replay reports stale after res
     assert.equal(freshAgain.dense.pendingCount, 0);
   } finally {
     await closeRetrievalHarness(restarted);
+  }
+});
+
+test('vector search can be turned on for an index built without it, and off again', async () => {
+  const off = createRetrievalHarness({ denseEnabled: false });
+  const { root, vault, env } = off;
+  const paths = searchStoreCachePaths(vault, env);
+  const request = { vault, origin: 'text', text: 'alpha project semantic', query: 'alpha project semantic', limit: 5 };
+  writeRetrievalSampleVault(vault);
+  await off.service.loadVault(vault, retrievalContext(), { preload: true, warmupQueryAnalyzer: false });
+  assert.notEqual(editionDense(paths).state, 'fresh');
+  const mark = { docId: 'none', path: 'Projects/Alpha.md' };
+  assert.deepEqual(await off.store.foldSaveDirtyMarks(vault, [mark]), { requested: 1, folded: [], skipped: [mark] });
+  await closeRetrievalHarness(off);
+
+  const on = createRetrievalHarness({ root, vault, env });
+  await on.service.refresh(vault, retrievalContext());
+  await waitFor(() => editionDense(paths).state === 'fresh', 5000);
+  assert.equal((await on.service.retrieve(request, retrievalContext())).dense.state, 'fresh');
+  await closeRetrievalHarness(on);
+
+  const offAgain = createRetrievalHarness({ root, vault, env, denseEnabled: false });
+  try {
+    const lexical = await offAgain.service.retrieve({ ...request, retrieval: 'lexical' }, retrievalContext());
+    assert.equal(lexical.status, 'ready');
+    assert.equal(lexical.dense.state, 'cold');
+    assert.ok(lexical.results.length > 0);
+    await assert.rejects(offAgain.service.retrieve(request, retrievalContext()), /Vector search is off/);
+  } finally {
+    await closeRetrievalHarness(offAgain);
   }
 });
 
