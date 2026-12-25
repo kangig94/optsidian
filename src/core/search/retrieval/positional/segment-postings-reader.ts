@@ -37,4 +37,12 @@ export class CanonicalSegmentPostingsReader {
     reader.assertDone();
     return postings;
   }
+
+  /** Every posting in stored order: for whole-segment work, far cheaper than looking each term up. */
+  *allPostings(): Generator<CanonicalPosting> {
+    const reader = new ByteReader(this.postingsBytes);
+    const count = reader.readUnsigned();
+    for (let index = 0; index < count; index += 1) yield readCanonicalPostingRow(reader);
+    reader.assertDone();
+  }
 }

@@ -1,3 +1,5 @@
+import { memoizeShortText } from './memoize.js';
+
 export const SEARCH_TOKEN_CHANNELS = ['morph', 'surface', 'ngram'] as const;
 
 export type SearchTokenChannel = (typeof SEARCH_TOKEN_CHANNELS)[number];
@@ -46,7 +48,7 @@ function normalizeSurfaceTerm(term: string): string {
   return term.normalize('NFKC').toLowerCase().trim();
 }
 
-function surfaceTermVariants(raw: string): string[] {
+const surfaceTermVariants = memoizeShortText((raw) => {
   const normalized = normalizeSurfaceTerm(raw);
   if (!normalized) return [];
 
@@ -57,7 +59,7 @@ function surfaceTermVariants(raw: string): string[] {
     if (isUsefulSurfaceVariant(term, normalized)) terms.push(term);
   }
   return terms;
-}
+});
 
 function expandSurfaceCompound(raw: string): string {
   return raw

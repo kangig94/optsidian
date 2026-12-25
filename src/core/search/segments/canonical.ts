@@ -6,7 +6,7 @@ import type { RetrieverIdentity } from '../contracts.js';
 import { identityPhraseCandidates } from '../ranking/identity.js';
 import { SEARCH_PROPERTIES } from '../schema.js';
 import type { SearchField } from '../../types.js';
-import { decodeUnsignedLeb128, encodeUnsignedLeb128, encodeZigZagLeb128, assertSafeUnsignedInteger } from './leb128.js';
+import { decodeUnsignedLeb128, encodeZigZagLeb128, assertSafeUnsignedInteger } from './leb128.js';
 
 const CANONICAL_SEGMENT_MAGIC = Uint8Array.from([0x4f, 0x53, 0x53, 0x47]);
 export const CANONICAL_SEGMENT_VERSION = 1;
@@ -247,6 +247,8 @@ export type CanonicalSnapshotBuildForTestsInput = {
 };
 
 const textEncoder = new TextEncoder();
+// Number.MAX_SAFE_INTEGER takes eight groups of seven bits.
+const MAX_LEB128_BYTES = 8;
 const textDecoder = new TextDecoder();
 
 type Section = {
@@ -2185,9 +2187,10 @@ function docFieldKey(docId: number, fieldId: number): string {
 
 function readFixedUnsigned64(bytes: Uint8Array, offset: number): number {
   if (offset < 0 || offset + 8 > bytes.length) throw new Error('truncated fixed unsigned integer');
-  const value = new DataView(bytes.buffer, bytes.byteOffset + offset, 8).getBigUint64(0, true);
-  if (value > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('fixed unsigned integer exceeds safe integer range');
-  return Number(value);
+  const view = new DataView(bytes.buffer, bytes.byteOffset + offset, 8);
+  const value = view.getUint32(4, true) * 2 ** 32 + view.getUint32(0, true);
+  if (value > Number.MAX_SAFE_INTEGER) throw new Error('fixed unsigned integer exceeds safe integer range');
+  return value;
 }
 
 function lineSpanSource(content: string): string {
@@ -2246,18 +2249,27 @@ function concatBytes(chunks: readonly Uint8Array[]): Uint8Array {
 }
 
 class ByteWriter {
-  private readonly chunks: Uint8Array[] = [];
+  private buffer = new Uint8Array(1024);
   private length = 0;
 
   writeUnsigned(value: number): void {
-    this.writeBytes(encodeUnsignedLeb128(value));
+    assertSafeUnsignedInteger(value, 'unsigned LEB128');
+    this.reserve(MAX_LEB128_BYTES);
+    let remaining = value;
+    while (remaining >= 128) {
+      this.buffer[this.length++] = (remaining % 128) + 128;
+      remaining = Math.floor(remaining / 128);
+    }
+    this.buffer[this.length++] = remaining;
   }
 
   writeFixedUnsigned64(value: number): void {
     assertSafeUnsignedInteger(value, 'fixed unsigned integer');
-    const bytes = new Uint8Array(8);
-    new DataView(bytes.buffer).setBigUint64(0, BigInt(value), true);
-    this.writeBytes(bytes);
+    this.reserve(8);
+    const view = new DataView(this.buffer.buffer, this.length, 8);
+    view.setUint32(0, value % 2 ** 32, true);
+    view.setUint32(4, Math.floor(value / 2 ** 32), true);
+    this.length += 8;
   }
 
   writeString(value: string): void {
@@ -2270,16 +2282,14 @@ class ByteWriter {
   }
 
   writeBytes(bytes: Uint8Array): void {
-    this.chunks.push(bytes);
+    this.reserve(bytes.byteLength);
+    this.buffer.set(bytes, this.length);
     this.length += bytes.byteLength;
   }
 
   writeAscii(value: string): void {
-    const bytes = new Uint8Array(value.length);
-    for (let index = 0; index < value.length; index += 1) {
-      bytes[index] = value.charCodeAt(index);
-    }
-    this.writeBytes(bytes);
+    this.reserve(value.length);
+    for (let index = 0; index < value.length; index += 1) this.buffer[this.length++] = value.charCodeAt(index);
   }
 
   byteLength(): number {
@@ -2287,7 +2297,15 @@ class ByteWriter {
   }
 
   bytes(): Uint8Array {
-    return concatBytes(this.chunks);
+    return this.buffer.slice(0, this.length);
+  }
+
+  private reserve(byteLength: number): void {
+    const needed = this.length + byteLength;
+    if (needed <= this.buffer.length) return;
+    const grown = new Uint8Array(Math.max(needed, this.buffer.length * 2));
+    grown.set(this.buffer.subarray(0, this.length));
+    this.buffer = grown;
   }
 }
 

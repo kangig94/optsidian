@@ -26,7 +26,8 @@ export function decodeUnsignedLeb128(bytes: Uint8Array, offset = 0): Leb128Read 
     if (value > Number.MAX_SAFE_INTEGER) throw new Error('unsigned LEB128 exceeds Number.MAX_SAFE_INTEGER');
     cursor += 1;
     if ((byte & 0x80) === 0) {
-      assertShortestUnsignedEncoding(bytes.subarray(offset, cursor), value);
+      // A longer encoding than needed always ends in an empty group.
+      if (byte === 0 && cursor - offset > 1) throw new Error('non-canonical unsigned LEB128 encoding');
       return { value, offset: cursor };
     }
     multiplier *= 128;
@@ -50,13 +51,5 @@ export function assertSafeUnsignedInteger(value: number, label: string): void {
 function assertSafeSignedInteger(value: number, label: string): void {
   if (!Number.isSafeInteger(value)) {
     throw new Error(`${label} must be a safe integer`);
-  }
-}
-
-function assertShortestUnsignedEncoding(encoded: Uint8Array, value: number): void {
-  const shortest = encodeUnsignedLeb128(value);
-  if (shortest.length !== encoded.length) throw new Error('non-canonical unsigned LEB128 encoding');
-  for (let index = 0; index < shortest.length; index += 1) {
-    if (shortest[index] !== encoded[index]) throw new Error('non-canonical unsigned LEB128 encoding');
   }
 }

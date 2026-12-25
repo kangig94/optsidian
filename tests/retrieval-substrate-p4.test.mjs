@@ -1048,6 +1048,23 @@ test('vector search can be turned on for an index built without it, and off agai
   }
 });
 
+test('a snapshot file damaged while the daemon runs is noticed and rebuilt', async () => {
+  const harness = createRetrievalHarness({ denseEnabled: false });
+  writeRetrievalSampleVault(harness.vault);
+  const load = () =>
+    harness.service.loadVault(harness.vault, retrievalContext(), { preload: false, warmupQueryAnalyzer: false });
+  try {
+    const { snapshotId } = await load();
+    const file = path.join(searchStoreCachePaths(harness.vault, harness.env).snapshotsDir, snapshotId);
+    fs.writeFileSync(file, '{}');
+
+    assert.equal((await load()).snapshotId, snapshotId);
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).snapshotId, snapshotId);
+  } finally {
+    await closeRetrievalHarness(harness);
+  }
+});
+
 test('P4 CPU policy picks CPU', async () => {
   const lifecycle = new ModelSessionLifecycle({
     policy: { mode: 'cpu' },

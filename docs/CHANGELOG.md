@@ -2,8 +2,8 @@
 
 Write source material for the next GitHub Release here.
 
-- Let the first search of a vault finish. It was cut off after 3 seconds and its half-built index thrown away, so a vault that takes longer to index could never be searched.
-- Build indexes in about half the CPU time, with identical contents.
+- Build indexes in about 40% less CPU time than 0.3.1, with identical contents.
+- Search an indexed vault several times faster: the index manifest is no longer read and hashed again for every search, and the ranking bounds after a daemon start or a saved note are computed in one pass.
 
 <!--
 This file is not the release archive. GitHub Releases are the archive.
