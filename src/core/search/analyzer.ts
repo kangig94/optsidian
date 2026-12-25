@@ -271,11 +271,14 @@ function scriptForRun(text: string): ScriptRun['script'] {
   return 'other';
 }
 
+// One for the whole process: creating a segmenter costs far more than segmenting a run with it.
+const wordSegmenter =
+  typeof Intl.Segmenter === 'function' ? new Intl.Segmenter(undefined, { granularity: 'word' }) : undefined;
+
 function tokenizeIntlRun(text: string): string[] {
-  const segmenter = intlSegmenter();
   const tokens: string[] = [];
-  if (segmenter) {
-    for (const segment of segmenter.segment(text)) {
+  if (wordSegmenter) {
+    for (const segment of wordSegmenter.segment(text)) {
       if (segment.isWordLike !== true) continue;
       for (const run of segment.segment.matchAll(WORD_SCRIPT_RUN_PATTERN)) {
         tokens.push(run[0]);
@@ -622,11 +625,6 @@ function normalizeAnalyzerInput(text: string): string {
     .replace(/[#._/\\-]+/gu, ' ')
     .replace(/\s+/gu, ' ')
     .trim();
-}
-
-function intlSegmenter(): Intl.Segmenter | undefined {
-  if (typeof Intl.Segmenter !== 'function') return undefined;
-  return new Intl.Segmenter(undefined, { granularity: 'word' });
 }
 
 function routerIdentity(

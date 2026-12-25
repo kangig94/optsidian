@@ -23,7 +23,6 @@ import {
   controlDeadlineFromNow,
   queryDeadlineFromNow,
   SEARCH_DAEMON_DEFAULT_READY_TIMEOUT_MS,
-  SEARCH_DAEMON_DEFAULT_SEARCH_DEADLINE_MS,
   SEARCH_DAEMON_HEARTBEAT_DEADLINE_MS,
   SEARCH_DAEMON_PULSE_STALENESS_MS,
   SEARCH_DAEMON_PROTOCOL_VERSION,
@@ -538,8 +537,8 @@ function makeRpcRequest(
 ): QueryDaemonRequest | ControlDaemonRequest {
   const deadline =
     capability === 'query'
-      ? queryDeadlineFromNow(method as QueryDaemonMethod, requestDeadlineMs(capability, method, payload, options))
-      : controlDeadlineFromNow(method as ControlDaemonMethod, requestDeadlineMs(capability, method, payload, options));
+      ? queryDeadlineFromNow(method as QueryDaemonMethod, requestDeadlineMs(method, payload, options))
+      : controlDeadlineFromNow(method as ControlDaemonMethod, requestDeadlineMs(method, payload, options));
   return {
     protocolVersion: SEARCH_DAEMON_PROTOCOL_VERSION,
     requestId: crypto.randomUUID(),
@@ -553,21 +552,12 @@ function makeRpcRequest(
 }
 
 function requestDeadlineMs(
-  capability: 'query' | 'control',
   method: QueryDaemonMethod | ControlDaemonMethod,
   payload: QueryDaemonRequest['payload'] | ControlDaemonRequest['payload'],
   options: ClientRequestOptions,
 ): number | undefined {
   if (options.deadlineMs !== undefined) return options.deadlineMs;
-  if (capability === 'query' && method === 'Retrieve') {
-    return SEARCH_DAEMON_DEFAULT_SEARCH_DEADLINE_MS;
-  }
-  if (
-    capability === 'control' &&
-    isVaultLifecycleMethod(method as ControlDaemonMethod) &&
-    'vault' in payload &&
-    typeof payload.vault === 'string'
-  ) {
+  if (mayBuildIndex(method) && 'vault' in payload && typeof payload.vault === 'string') {
     const stats = vaultMarkdownStats(payload.vault);
     if (stats !== undefined) return vaultLifecycleDeadlineMs(stats.fileCount, stats.byteCount);
   }
@@ -582,7 +572,7 @@ function lifecycleDeadlineMs(
   readyTimeoutMs: number,
 ): number {
   if (options.deadlineMs !== undefined) return options.deadlineMs;
-  const requestMs = requestDeadlineMs(capability, method, payload, options);
+  const requestMs = requestDeadlineMs(method, payload, options);
   if (requestMs !== undefined) return Math.max(requestMs, readyTimeoutMs);
   const defaultMs =
     capability === 'query'
@@ -599,10 +589,20 @@ function incarnationField(
   return { incarnation: owner.incarnationId };
 }
 
-function isVaultLifecycleMethod(method: ControlDaemonMethod): boolean {
-  return (
-    method === 'LoadVault' || method === 'Rebuild' || method === 'Refresh' || method === 'Compact' || method === 'Clear'
-  );
+// The first search of a vault builds its index too. Giving up early would throw that build away, so no
+// later search could finish it either.
+const INDEX_BUILDING_METHODS: ReadonlySet<QueryDaemonMethod | ControlDaemonMethod> = new Set([
+  'Search',
+  'Retrieve',
+  'LoadVault',
+  'Rebuild',
+  'Refresh',
+  'Compact',
+  'Clear',
+]);
+
+function mayBuildIndex(method: QueryDaemonMethod | ControlDaemonMethod): boolean {
+  return INDEX_BUILDING_METHODS.has(method);
 }
 
 function searchPayloadToRetrieve(payload: SearchRequestPayload): RetrieveRequestPayload {

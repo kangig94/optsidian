@@ -34,6 +34,7 @@ import {
   canonicalSegmentHash,
   canonicalSnapshotManifestBytes,
   canonicalValueBytes,
+  compareUtf8,
   corpusSnapshotIdFromManifest,
   decodeCanonicalBm25Section,
   decodeCanonicalSegment,
@@ -492,7 +493,7 @@ export function scanBuildDocuments(vaultRoot: string): BuildDocumentScan {
   const root = vaultRealpath(vaultRoot);
   const files = walkFiles(root, root, { includeHidden: false, all: false })
     .map((abs) => vaultRelative(root, abs))
-    .sort((left, right) => compareUtf8(left, right));
+    .sort((left, right) => compareNormalized(left, right));
   const documents = files
     .map((relPath) => scanBuildDocument(root, relPath))
     .filter((document): document is BuildDocumentScanRecord => document !== undefined);
@@ -574,7 +575,7 @@ function resolveParsedDocumentLinkEdges(
 ): ResolvedLinkEdge[] {
   const targetIndex = buildLinkTargetIndex(scannedPaths);
   const edges = new Map<string, ResolvedLinkEdge>();
-  const sortedDocuments = [...documents].sort((left, right) => compareUtf8(left.path, right.path));
+  const sortedDocuments = [...documents].sort((left, right) => compareNormalized(left.path, right.path));
   for (const document of sortedDocuments) {
     for (const link of document.unresolvedLinks) {
       const targetPath = resolveLinkTarget(vaultRoot, document.path, link.targetPath, targetIndex);
@@ -593,7 +594,7 @@ function resolveParsedDocumentLinkEdges(
 }
 
 export function sortParsedBuildDocuments(documents: readonly ParsedBuildDocument[]): ParsedBuildDocument[] {
-  const sorted = [...documents].sort((left, right) => compareUtf8(left.documentId, right.documentId));
+  const sorted = [...documents].sort((left, right) => compareNormalized(left.documentId, right.documentId));
   assertParsedDocumentsSortedByDocumentId(sorted);
   return sorted;
 }
@@ -901,7 +902,7 @@ function liveDocumentRecordsFromScan(
         partitionId: partitionIdForDocument(documentId, partitionBits),
       };
     })
-    .sort((left, right) => compareUtf8(left.documentId, right.documentId));
+    .sort((left, right) => compareNormalized(left.documentId, right.documentId));
   for (let index = 1; index < sorted.length; index += 1) {
     if (sorted[index - 1].documentId === sorted[index].documentId) {
       throw new Error(`incremental build base diff failed: duplicate live documentId ${sorted[index].documentId}`);
@@ -975,7 +976,7 @@ function affectedPartitionPlansForBase(
     .map(([partitionId, plan]) => ({
       partitionId,
       freshPaths: plan.freshPaths,
-      retainedDocumentIds: plan.retainedDocumentIds.sort(compareUtf8),
+      retainedDocumentIds: plan.retainedDocumentIds.sort(compareNormalized),
     }))
     .sort((left, right) => left.partitionId - right.partitionId);
 }
@@ -1151,7 +1152,7 @@ function sortBuildSnapshotDocumentProjections(
   documents: readonly BuildSnapshotDocumentProjection[],
 ): BuildSnapshotDocumentProjection[] {
   const sorted = [...documents].sort((left, right) =>
-    compareUtf8(left.liveManifest.documentId, right.liveManifest.documentId),
+    compareNormalized(left.liveManifest.documentId, right.liveManifest.documentId),
   );
   assertBuildSnapshotDocumentProjectionsSortedByDocumentId(sorted);
   return sorted;
@@ -1300,7 +1301,7 @@ function buildSegment(partitionId: number, documents: readonly ParsedBuildDocume
 }
 
 export function foldSegment(partitionId: number, contributions: readonly DocumentSegmentContribution[]): BuiltSegment {
-  const sorted = [...contributions].sort((left, right) => compareUtf8(left.documentId, right.documentId));
+  const sorted = [...contributions].sort((left, right) => compareNormalized(left.documentId, right.documentId));
   const postings: CanonicalPosting[] = [];
   const canonicalDocuments: CanonicalDocumentRecord[] = [];
   const fieldTexts: CanonicalFieldText[] = [];
@@ -1363,7 +1364,7 @@ function assertParsedDocumentsSortedByDocumentId(documents: readonly ParsedBuild
   for (let index = 1; index < documents.length; index += 1) {
     const previous = documents[index - 1];
     const current = documents[index];
-    const order = compareUtf8(previous.documentId, current.documentId);
+    const order = compareNormalized(previous.documentId, current.documentId);
     if (order === 0)
       throw new Error(`parallel build determinism assertion failed: duplicate documentId ${current.documentId}`);
     if (order > 0) {
@@ -1386,7 +1387,7 @@ function assertBuildSnapshotDocumentProjectionsSortedByDocumentId(
   for (let index = 1; index < documents.length; index += 1) {
     const previous = documents[index - 1].liveManifest;
     const current = documents[index].liveManifest;
-    const order = compareUtf8(previous.documentId, current.documentId);
+    const order = compareNormalized(previous.documentId, current.documentId);
     if (order === 0)
       throw new Error(`parallel build determinism assertion failed: duplicate documentId ${current.documentId}`);
     if (order > 0) {
@@ -1626,7 +1627,7 @@ function buildBm25StatsRows(stats: ReadonlyMap<string, MutableBuildBm25Stats>): 
         (channelRank.get(left.channel) ?? Number.MAX_SAFE_INTEGER) -
         (channelRank.get(right.channel) ?? Number.MAX_SAFE_INTEGER);
       if (channelOrder !== 0) return channelOrder;
-      const channelNameOrder = compareUtf8(left.channel, right.channel);
+      const channelNameOrder = compareNormalized(left.channel, right.channel);
       if (channelNameOrder !== 0) return channelNameOrder;
       return left.fieldId - right.fieldId;
     })
@@ -1637,7 +1638,7 @@ function buildBm25StatsRows(stats: ReadonlyMap<string, MutableBuildBm25Stats>): 
       totalFieldLength: entry.totalFieldLength,
       documentLengths: entry.documentLengths.sort((left, right) => left.docId - right.docId),
       documentFrequencies: [...entry.documentFrequencies.entries()]
-        .sort(([left], [right]) => compareUtf8(left, right))
+        .sort(([left], [right]) => compareNormalized(left, right))
         .map(([term, frequency]) => ({ term, frequency })),
     }));
 }
@@ -1908,7 +1909,7 @@ function lineSpanSource(content: string): string {
 }
 
 function buildLinkTargetIndex(scannedPaths: readonly string[]): LinkTargetIndex {
-  const paths = [...new Set(scannedPaths.map(normalizeVaultRelativePath).filter(Boolean))].sort(compareUtf8);
+  const paths = [...new Set(scannedPaths.map(normalizeVaultRelativePath).filter(Boolean))].sort(compareNormalized);
   const byPath = new Map<string, string>();
   const byPathNoMarkdownExtension = new Map<string, string[]>();
   const byBasename = new Map<string, string[]>();
@@ -1928,7 +1929,7 @@ function addLinkTargetAlias(index: Map<string, string[]>, alias: string, relPath
   if (!normalized) return;
   const entries = index.get(normalized) ?? [];
   if (!entries.includes(relPath)) entries.push(relPath);
-  index.set(normalized, entries.sort(compareUtf8));
+  index.set(normalized, entries.sort(compareNormalized));
 }
 
 function resolveLinkTarget(
@@ -2019,10 +2020,10 @@ function stripMarkdownExtension(value: string): string {
 
 function compareResolvedLinkEdges(left: ResolvedLinkEdge, right: ResolvedLinkEdge): number {
   return (
-    compareUtf8(left.sourcePath, right.sourcePath) ||
-    compareUtf8(left.targetPath, right.targetPath) ||
-    compareUtf8(left.sourceDocumentId, right.sourceDocumentId) ||
-    compareUtf8(left.targetDocumentId, right.targetDocumentId)
+    compareNormalized(left.sourcePath, right.sourcePath) ||
+    compareNormalized(left.targetPath, right.targetPath) ||
+    compareNormalized(left.sourceDocumentId, right.sourceDocumentId) ||
+    compareNormalized(left.targetDocumentId, right.targetDocumentId)
   );
 }
 
@@ -2047,12 +2048,6 @@ function utf8(value: string): Uint8Array {
   return new TextEncoder().encode(value.normalize('NFC'));
 }
 
-function compareUtf8(left: string, right: string): number {
-  const leftBytes = utf8(left);
-  const rightBytes = utf8(right);
-  const length = Math.min(leftBytes.length, rightBytes.length);
-  for (let index = 0; index < length; index += 1) {
-    if (leftBytes[index] !== rightBytes[index]) return leftBytes[index] - rightBytes[index];
-  }
-  return leftBytes.length - rightBytes.length;
+function compareNormalized(left: string, right: string): number {
+  return compareUtf8(left.normalize('NFC'), right.normalize('NFC'));
 }

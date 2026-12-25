@@ -3229,8 +3229,7 @@ test('AC5 detector loci distinguish post-ready wedge, pre-ready grace, and crash
 test('lifecycle deadlines scale with vault markdown count and bytes', async () => {
   const { createSearchDaemonClient } = await import('../src/daemon/client.ts');
   const { createOwnerRegistry, desiredOwnerIdentity } = await import('../src/daemon/owner-registry.ts');
-  const { SEARCH_DAEMON_DEFAULT_SEARCH_DEADLINE_MS, vaultLifecycleDeadlineMs } =
-    await import('../src/daemon/protocol.ts');
+  const { vaultLifecycleDeadlineMs } = await import('../src/daemon/protocol.ts');
   const vault = tempRoot();
   const alpha = '# Alpha\n';
   const beta = `# Beta\n\n${'x'.repeat(1024 * 1024)}\n`;
@@ -3294,10 +3293,11 @@ test('lifecycle deadlines scale with vault markdown count and bytes', async () =
   assert.ok(loadRequest.deadline >= before + expected - 100);
   assert.ok(loadRequest.deadline <= Date.now() + expected + 1000);
 
+  const beforeSearch = Date.now();
   await client.search({ vault, query: 'alpha', limit: 1 });
   const searchRequest = requests.find((request) => request.method === 'Search');
   assert.ok(searchRequest);
-  assert.ok(searchRequest.deadline >= Date.now() + SEARCH_DAEMON_DEFAULT_SEARCH_DEADLINE_MS - 1000);
+  assert.ok(searchRequest.deadline >= beforeSearch + expected - 100, 'the first search builds the index');
 });
 
 test('daemon client sends prune as a global cache request', async () => {

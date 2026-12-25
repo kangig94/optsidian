@@ -680,7 +680,7 @@ function normalizePostings(postings: readonly CanonicalPosting[]): CanonicalPost
 }
 
 function comparePostings(left: CanonicalPosting, right: CanonicalPosting): number {
-  const termOrder = compareBytes(utf8(left.term), utf8(right.term));
+  const termOrder = compareUtf8(left.term, right.term);
   if (termOrder !== 0) return termOrder;
   if (left.fieldId !== right.fieldId) return left.fieldId - right.fieldId;
   return left.docId - right.docId;
@@ -1797,7 +1797,7 @@ function decodeCanonicalTermDictionarySection(bytes: Uint8Array): CanonicalTermD
     assertSafeUnsignedInteger(entry.postingCount, 'term dictionary postingCount');
     if (entry.postingCount <= 0) throw new Error('term dictionary postingCount must be positive');
     if (entry.postingsByteLength <= 0) throw new Error('term dictionary postingsByteLength must be positive');
-    if (previousTerm !== undefined && compareBytes(utf8(previousTerm), utf8(entry.term)) >= 0) {
+    if (previousTerm !== undefined && compareUtf8(previousTerm, entry.term) >= 0) {
       throw new Error('term dictionary entries must be sorted by term bytes');
     }
     previousTerm = entry.term;
@@ -1882,7 +1882,7 @@ function writeCanonicalValue(writer: ByteWriter, value: unknown): void {
   if (isRecord(value)) {
     const entries = Object.entries(value)
       .filter((entry): entry is [string, unknown] => entry[1] !== undefined)
-      .sort(([left], [right]) => compareBytes(utf8(left.normalize('NFC')), utf8(right.normalize('NFC'))));
+      .sort(([left], [right]) => compareUtf8(left.normalize('NFC'), right.normalize('NFC')));
     writer.writeAscii('o');
     writer.writeUnsigned(entries.length);
     for (const [key, entryValue] of entries) {
@@ -2115,15 +2115,15 @@ function bm25GlobalOrder(channelOrder: readonly string[]) {
     const leftRank = channelRank.get(leftChannel) ?? Number.MAX_SAFE_INTEGER;
     const rightRank = channelRank.get(rightChannel) ?? Number.MAX_SAFE_INTEGER;
     if (leftRank !== rightRank) return leftRank - rightRank;
-    const channelOrderResult = compareBytes(utf8(leftChannel), utf8(rightChannel));
+    const channelOrderResult = compareUtf8(leftChannel, rightChannel);
     if (channelOrderResult !== 0) return channelOrderResult;
     if (leftFieldId !== rightFieldId) return leftFieldId - rightFieldId;
-    return compareBytes(utf8(leftTerm), utf8(rightTerm));
+    return compareUtf8(leftTerm, rightTerm);
   };
 }
 
 function compareBm25FieldStats(left: CanonicalBm25FieldStats, right: CanonicalBm25FieldStats): number {
-  const channelOrder = compareBytes(utf8(left.channel), utf8(right.channel));
+  const channelOrder = compareUtf8(left.channel, right.channel);
   if (channelOrder !== 0) return channelOrder;
   return left.fieldId - right.fieldId;
 }
@@ -2143,7 +2143,7 @@ function mergeBm25DocumentFrequencies(
       assertSafeUnsignedInteger(frequency, 'BM25 document frequency');
       return { term, frequency };
     })
-    .sort((left, right) => compareBytes(utf8(left.term), utf8(right.term)));
+    .sort((left, right) => compareUtf8(left.term, right.term));
 }
 
 function assertNoDuplicateNumbers(values: readonly number[], label: string): void {
@@ -2210,7 +2210,20 @@ function utf8Decode(bytes: Uint8Array): string {
 }
 
 function compareByteStrings(left: string, right: string): number {
-  return compareBytes(utf8(left.normalize('NFC')), utf8(right.normalize('NFC')));
+  return compareUtf8(left.normalize('NFC'), right.normalize('NFC'));
+}
+
+/** Orders strings as their UTF-8 bytes would be, encoding them only where UTF-16 order can differ. */
+export function compareUtf8(left: string, right: string): number {
+  const length = Math.min(left.length, right.length);
+  for (let index = 0; index < length; index += 1) {
+    const leftUnit = left.charCodeAt(index);
+    const rightUnit = right.charCodeAt(index);
+    if (leftUnit === rightUnit) continue;
+    if (leftUnit >= 0xd800 && rightUnit >= 0xd800) return compareBytes(utf8(left), utf8(right));
+    return leftUnit - rightUnit;
+  }
+  return left.length - right.length;
 }
 
 function compareBytes(left: Uint8Array, right: Uint8Array): number {
