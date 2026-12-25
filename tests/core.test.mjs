@@ -2050,3 +2050,26 @@ test(
     );
   },
 );
+
+test('index terms are ordered by their UTF-8 bytes', async () => {
+  const { compareUtf8 } = await import('../src/core/search/segments/canonical.ts');
+  const terms = [
+    '',
+    'a',
+    'ab',
+    'é',
+    '고양이',
+    '\u{ffff}',
+    '\u{e000}',
+    '\u{1f600}',
+    '\u{1f601}',
+    'a\u{1f600}',
+    '\ud800',
+  ];
+  for (const left of terms) {
+    for (const right of terms) {
+      const expected = Buffer.compare(Buffer.from(left), Buffer.from(right));
+      assert.equal(Math.sign(compareUtf8(left, right)), expected, JSON.stringify([left, right]));
+    }
+  }
+});
