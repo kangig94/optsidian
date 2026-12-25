@@ -1,3 +1,4 @@
+import { memoizeShortText } from './analysis/memoize.js';
 import { UsageError } from '../../errors.js';
 import { ANALYZER_VERSION } from './constants.js';
 import { KIWI_MODEL_TYPE, KIWI_MODEL_VERSION, KIWI_NLP_VERSION } from '../kiwi/artifact.js';
@@ -243,7 +244,7 @@ function tokenizeScriptRun(
   run: ScriptRun,
   declaredAnalyzers: readonly SearchDeclaredAnalyzer[],
   kiwi?: { tokens(text: string): string[] } | null,
-): string[] {
+): readonly string[] {
   if (run.script === 'hangul' && declaredAnalyzers.includes('ko') && kiwi) {
     return kiwi.tokens(run.text);
   }
@@ -275,7 +276,7 @@ function scriptForRun(text: string): ScriptRun['script'] {
 const wordSegmenter =
   typeof Intl.Segmenter === 'function' ? new Intl.Segmenter(undefined, { granularity: 'word' }) : undefined;
 
-function tokenizeIntlRun(text: string): string[] {
+const tokenizeIntlRun = memoizeShortText((text) => {
   const tokens: string[] = [];
   if (wordSegmenter) {
     for (const segment of wordSegmenter.segment(text)) {
@@ -290,7 +291,7 @@ function tokenizeIntlRun(text: string): string[] {
     }
   }
   return tokens;
-}
+});
 
 function normalizeToken(token: string): string {
   let normalized = foldLatinDiacritics(token);

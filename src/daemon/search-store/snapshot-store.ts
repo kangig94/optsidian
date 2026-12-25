@@ -442,6 +442,8 @@ const EMBEDDING_DOCUMENT_SLICE_SIZE = 32;
 const DEFAULT_EMBEDDING_TOKEN_BUDGET = 8192;
 const BACKGROUND_EMBEDDING_BUILD_LANES: readonly RetrievalEmbeddingBuildLane[] = ['save', 'refresh', 'rebuild'];
 
+const VERIFIED_ENVELOPE_LIMIT = 4;
+
 export class DaemonSnapshotStore implements SnapshotStore {
   private readonly env: NodeJS.ProcessEnv;
   private readonly countCap: number;
@@ -467,6 +469,7 @@ export class DaemonSnapshotStore implements SnapshotStore {
   private readonly tenancyFence: TenancyFenceProvider & { writerToken?: CurrentWriterToken };
   private readonly publisherLaneCancellation: NonNullable<DaemonSnapshotStoreOptions['publisherLaneCancellation']>;
   private readonly loaded = new Map<string, LoadedSnapshot>();
+  private readonly verifiedEnvelopes = new Map<string, { mtimeMs: number; size: number; envelope: SnapshotEnvelope }>();
   private readonly activeByVault = new Map<string, string>();
   private readonly queuedGcVaults = new Set<string>();
   private readonly gcChains = new Map<string, Promise<void>>();
@@ -2278,18 +2281,33 @@ export class DaemonSnapshotStore implements SnapshotStore {
   private readSnapshotEnvelope(paths: SearchStoreCachePaths, snapshotId: string): SnapshotEnvelope | undefined {
     if (!isValidSnapshotId(snapshotId)) return undefined;
     try {
-      const parsed = JSON.parse(fs.readFileSync(path.join(paths.snapshotsDir, snapshotId), 'utf8')) as unknown;
-      if (!isSnapshotEnvelope(parsed)) return undefined;
-      const actual = snapshotIdFromManifest(parsed.manifest);
-      if (actual !== parsed.snapshotId || parsed.snapshotId !== snapshotId) return undefined;
-      if (!linkGraphSidecarExists(paths, parsed.linkGraphId)) return undefined;
-      for (const partition of parsed.manifest.partitions) {
+      const envelope = this.verifiedEnvelope(path.join(paths.snapshotsDir, snapshotId), snapshotId);
+      if (!envelope || !linkGraphSidecarExists(paths, envelope.linkGraphId)) return undefined;
+      for (const partition of envelope.manifest.partitions) {
         if (!fs.existsSync(safeSegmentPath(paths.segmentsDir, partition.segmentHash))) return undefined;
       }
-      return parsed;
+      return envelope;
     } catch {
       return undefined;
     }
+  }
+
+  // Every search asks for the active envelope several times, and hashing its manifest is slow, so one
+  // that was verified is trusted until its file changes.
+  private verifiedEnvelope(file: string, snapshotId: string): SnapshotEnvelope | undefined {
+    const { mtimeMs, size } = fs.statSync(file);
+    const known = this.verifiedEnvelopes.get(file);
+    if (known?.mtimeMs === mtimeMs && known.size === size) return known.envelope;
+    this.verifiedEnvelopes.delete(file);
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
+    if (!isSnapshotEnvelope(parsed)) return undefined;
+    if (snapshotIdFromManifest(parsed.manifest) !== snapshotId || parsed.snapshotId !== snapshotId) return undefined;
+    this.verifiedEnvelopes.set(file, { mtimeMs, size, envelope: parsed });
+    for (const oldest of this.verifiedEnvelopes.keys()) {
+      if (this.verifiedEnvelopes.size <= VERIFIED_ENVELOPE_LIMIT) break;
+      this.verifiedEnvelopes.delete(oldest);
+    }
+    return parsed;
   }
 
   private async readSnapshotEnvelopeAsync(

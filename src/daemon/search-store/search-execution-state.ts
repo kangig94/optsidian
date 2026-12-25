@@ -188,30 +188,30 @@ function snapshotBm25SingleTermBounds(snapshot: SearchSnapshot): ReadonlyMap<str
 
   const bm25StatsLookup = createPositionalBm25StatsLookup(snapshot.bm25Stats);
   const fieldLengthLookup = createSearchFieldLengthLookup();
-  for (const row of snapshot.bm25Stats.rows) {
-    const field = POSITIONAL_FIELD_BY_ID[row.fieldId];
-    if (!field) continue;
-    const key = bm25BoundKey(row.channel, field);
-    let maxScore = bounds.get(key) ?? 0;
-    for (const segment of snapshot.segments) {
-      for (const posting of segment.postings.postingsForTerm(canonicalPostingTerm(row.channel, row.term))) {
-        if (posting.fieldId !== row.fieldId) continue;
-        const fieldLength = fieldLengthLookup(segment, posting.docId, row.channel, row.fieldId);
-        const score = bm25TermScoreFromStatsLookup(
-          bm25StatsLookup,
-          row.channel,
-          row.term,
-          row.fieldId,
-          posting.positions.length,
-          fieldLength,
-        );
-        if (!Number.isFinite(score) || score < 0) {
-          throw new Error(`invalid BM25 bound observation for ${row.channel}/${field}/${row.term}`);
-        }
-        if (score > maxScore) maxScore = score;
+  for (const segment of snapshot.segments) {
+    for (const posting of segment.postings.allPostings()) {
+      const field = POSITIONAL_FIELD_BY_ID[posting.fieldId];
+      if (!field) continue;
+      const separator = posting.term.indexOf('\u0000');
+      const channel = posting.term.slice(0, separator) as SearchTokenChannel;
+      const term = posting.term.slice(separator + 1);
+      const key = bm25BoundKey(channel, field);
+      const maxScore = bounds.get(key);
+      if (maxScore === undefined) continue;
+      const fieldLength = fieldLengthLookup(segment, posting.docId, channel, posting.fieldId);
+      const score = bm25TermScoreFromStatsLookup(
+        bm25StatsLookup,
+        channel,
+        term,
+        posting.fieldId,
+        posting.positions.length,
+        fieldLength,
+      );
+      if (!Number.isFinite(score) || score < 0) {
+        throw new Error(`invalid BM25 bound observation for ${channel}/${field}/${term}`);
       }
+      if (score > maxScore) bounds.set(key, score);
     }
-    bounds.set(key, maxScore);
   }
 
   bm25SingleTermBoundCache.set(snapshot.snapshotId, bounds);
@@ -243,10 +243,6 @@ function queryChannelTermCounts(channels: SearchTokenChannelTerms): Partial<Reco
   const counts: Partial<Record<SearchTokenChannel, number>> = {};
   for (const channel of SEARCH_TOKEN_CHANNELS) counts[channel] = new Set(channels[channel]).size;
   return counts;
-}
-
-function canonicalPostingTerm(channel: SearchTokenChannel, term: string): string {
-  return `${channel}\u0000${term.normalize('NFC').trim()}`;
 }
 
 function envPositiveInt(env: NodeJS.ProcessEnv, key: string): number | undefined {

@@ -2073,3 +2073,17 @@ test('index terms are ordered by their UTF-8 bytes', async () => {
     }
   }
 });
+
+test('a number stored with more bytes than it needs is refused', async () => {
+  const { decodeUnsignedLeb128, encodeUnsignedLeb128 } = await import('../src/core/search/segments/leb128.ts');
+  for (const value of [0, 1, 127, 128, 16384, Number.MAX_SAFE_INTEGER]) {
+    const bytes = encodeUnsignedLeb128(value);
+    assert.deepEqual(decodeUnsignedLeb128(bytes), { value, offset: bytes.length });
+  }
+  for (const padded of [
+    [0x80, 0x00],
+    [0x81, 0x80, 0x00],
+  ]) {
+    assert.throws(() => decodeUnsignedLeb128(Uint8Array.from(padded)), /non-canonical/);
+  }
+});

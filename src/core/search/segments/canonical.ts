@@ -2185,9 +2185,10 @@ function docFieldKey(docId: number, fieldId: number): string {
 
 function readFixedUnsigned64(bytes: Uint8Array, offset: number): number {
   if (offset < 0 || offset + 8 > bytes.length) throw new Error('truncated fixed unsigned integer');
-  const value = new DataView(bytes.buffer, bytes.byteOffset + offset, 8).getBigUint64(0, true);
-  if (value > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('fixed unsigned integer exceeds safe integer range');
-  return Number(value);
+  const view = new DataView(bytes.buffer, bytes.byteOffset + offset, 8);
+  const value = view.getUint32(4, true) * 2 ** 32 + view.getUint32(0, true);
+  if (value > Number.MAX_SAFE_INTEGER) throw new Error('fixed unsigned integer exceeds safe integer range');
+  return value;
 }
 
 function lineSpanSource(content: string): string {
