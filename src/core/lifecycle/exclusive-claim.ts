@@ -8,6 +8,7 @@ import {
   fsyncFileSync,
   writePrivateFileSync,
 } from '../private-path.js';
+import { replaceByRenameSync } from '../../replace-by-rename.js';
 import {
   createProcessToken,
   defaultProcessStartIdentityProvider,
@@ -228,7 +229,7 @@ function rebindExclusiveClaimOwner(claimDir: string, expectedClaimId: string, ow
     const current = readExclusiveClaimOwner(claimDir);
     if (!current || current.claimId !== expectedClaimId) return false;
 
-    fs.renameSync(tmpPath, ownerPath);
+    replaceByRenameSync(tmpPath, ownerPath);
     fsyncDirSync(claimDir);
     const rebound = readExclusiveClaimOwner(claimDir);
     return Boolean(

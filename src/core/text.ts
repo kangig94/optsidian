@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+
 export type TextLines = {
   lines: string[];
   eol: string;
@@ -10,6 +12,25 @@ export function decodeUtf8(buffer: Buffer, label: string): string {
   } catch {
     throw new Error(`${label} is not valid UTF-8`);
   }
+}
+
+/** Keeps a BOM, and refuses other encodings: saving a lossy decode would destroy the note. */
+export function readUtf8Exact(filePath: string, label: string): string {
+  try {
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(fs.readFileSync(filePath));
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    throw new Error(`${label} is not valid UTF-8`, { cause: error });
+  }
+}
+
+/** True when every line of the text ends with CRLF. */
+export function usesCrlf(text: string): boolean {
+  return text.includes('\r\n') && !/(^|[^\r])\n/.test(text);
+}
+
+export function toLf(text: string): string {
+  return text.replaceAll('\r\n', '\n');
 }
 
 export function splitText(text: string): TextLines {

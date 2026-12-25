@@ -17,7 +17,7 @@ test('nvidia-smi free-memory output parses MiB to bytes using the minimum GPU va
   assert.equal(parseNvidiaSmiFreeMemoryBytes('1024\nnot-a-number\n'), 0);
 });
 
-test('platform branches use nvidia-smi on linux, os freemem on darwin, and zero elsewhere', async () => {
+test('platform branches use nvidia-smi on linux and windows, os freemem on darwin, and zero elsewhere', async () => {
   const linuxCalls = [];
   const linuxProbe = createVramProbe({
     platform: 'linux',
@@ -36,6 +36,9 @@ test('platform branches use nvidia-smi on linux, os freemem on darwin, and zero 
     },
   ]);
 
+  const windowsProbe = createVramProbe({ platform: 'win32', now: () => 0, exec: () => '512\r\n' });
+  assert.deepEqual(await windowsProbe(), { freeBytes: 512 * MIB_BYTES });
+
   let darwinExecCalls = 0;
   const darwinProbe = createVramProbe({
     platform: 'darwin',
@@ -51,7 +54,7 @@ test('platform branches use nvidia-smi on linux, os freemem on darwin, and zero 
 
   let otherExecCalls = 0;
   const otherProbe = createVramProbe({
-    platform: 'win32',
+    platform: 'freebsd',
     now: () => 0,
     exec() {
       otherExecCalls += 1;

@@ -23,13 +23,22 @@ import { runWrite } from './cli/commands/write.js';
 import { runPluginInstall } from './cli/commands/plugin.js';
 import { runSearchDaemon } from './daemon/server.js';
 import { runSearchDaemonWorker } from './daemon/worker-entry.js';
-import { maybeCheckForUpdateNotice } from './update/installer.js';
+import { maybeCheckForUpdateNotice } from './update/notice.js';
 import { OPTSIDIAN_VERSION } from './version.js';
 
+// Windows would otherwise run a `git.exe` or `gh.exe` lying in the working directory before the one on PATH.
+process.env.NoDefaultCurrentDirectoryInExePath = '1';
+
 async function main(): Promise<void> {
-  const argv = process.argv.slice(2);
+  const argv = commandFirst(process.argv.slice(2));
   await runMain(argv);
   await writeUpdateNoticeIfNeeded(argv);
+}
+
+// The native CLI takes `vault=<name>` before the command; accept that order for every command.
+function commandFirst(argv: string[]): string[] {
+  const at = argv.findIndex((token) => !token.startsWith('vault='));
+  return at > 0 ? [argv[at], ...argv.slice(0, at), ...argv.slice(at + 1)] : argv;
 }
 
 async function runMain(argv: string[]): Promise<void> {

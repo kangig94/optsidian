@@ -12,6 +12,7 @@ import {
 } from './private-path.js';
 import { downloadFile } from '../net/github.js';
 import { RuntimeError } from '../errors.js';
+import { replaceByRenameSync } from '../replace-by-rename.js';
 
 const RE2_WASM_VERSION = '1.0.2';
 const RE2_WASM_TARBALL_SHA256 = '921fcca89d8a0fec91e4a4e175d016d5fc91770af44090b6f7925896bd985231';
@@ -110,7 +111,7 @@ export async function ensureRe2Runtime(env: NodeJS.ProcessEnv = process.env): Pr
     ensurePrivateDirSync(tempDir, 'Optsidian RE2 wasm temp directory');
     try {
       await installRe2Runtime(tempDir, env);
-      fs.renameSync(tempDir, targetDir);
+      replaceByRenameSync(tempDir, targetDir);
     } catch (error) {
       fs.rmSync(tempDir, { recursive: true, force: true });
       throw error;

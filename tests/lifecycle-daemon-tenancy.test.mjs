@@ -4,6 +4,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { ipcAddress } from './helpers/ipc-address.mjs';
 
 import { createSearchDaemonClient } from '../src/daemon/client.ts';
 import {
@@ -35,7 +36,7 @@ test('AC7 partial-bind is unrepresentable under a single tenancy socket record',
 
 test('AC8 stale socket path is unlinked only after a failed connect probe', async () => {
   const root = tempRoot();
-  const socketPath = path.join(root, 'daemon.sock');
+  const socketPath = ipcAddress(root, 'daemon.sock');
   const live = net.createServer();
   await listen(live, socketPath);
   assert.equal(await probeSocketPath(socketPath), 'listening');

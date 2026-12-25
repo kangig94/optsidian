@@ -32,10 +32,18 @@ Korean search changes should model token channels explicitly, for example surfac
 ```bash
 npm install
 npm run build
-npm run package:release
 npm test
 npm pack --dry-run
 ```
+
+The suite runs on Linux, macOS, and Windows, and CI runs it on Ubuntu and Windows. On Windows, tests
+start their fake executables through a small launcher compiled with the C# compiler that ships with
+Windows (`tests/helpers/fake-executable.mjs`). The tests also need `python3` on `PATH`.
+`npm run test:slow` includes a real `npm install -g` of the packed release into a temporary prefix.
+The built files are Node scripts; on Windows run them as `node dist/optsidian`.
+
+A daemon started from source keeps running the code it started with. Stop it after editing the source,
+or set a short `OPTSIDIAN_SEARCH_DAEMON_IDLE_MS`.
 
 Run the built CLI locally:
 
@@ -84,22 +92,18 @@ release message.
 gh release create vX.Y.Z \
   --title "vX.Y.Z" \
   --notes-file /path/to/release-notes.md \
-  --verify-tag
+  --verify-tag \
+  --latest=false
 ```
 
-The `release.yml` workflow validates that the pushed tag matches `package.json`,
-runs the full test suite, builds `dist/`, emits `release/optsidian-vX.Y.Z`,
-`release/optsidian-mcp-vX.Y.Z`, and `release/checksums-vX.Y.Z.txt`, generates
-`release/attestation-vX.Y.Z.json` from the checksum subject list, and uploads
-those assets to the existing GitHub Release. The workflow intentionally fails if
-the release does not already exist, so create the curated release body manually
-and rerun the workflow if the tag workflow reached the upload step first.
+The workflow marks the release as latest once its assets are uploaded, so the install command never
+points at an empty release.
 
-`v0.3.x` is the attestation migration bridge. It keeps checksum assets and the
-explicit `OPTSIDIAN_RELEASE_VERIFY=checksum` fallback so `v0.2.x` installs can
-update to `v0.3.0`. For `v0.4.0`, remove that bridge: drop checksum-only and
-best-effort verification modes, require attestations unconditionally, and stop
-publishing compatibility assets that old installers can consume.
+Pushing a `v*` tag runs the test suite, packs `release/optsidian.tgz`, attests it, and uploads it with
+`release/attestation.json` to the existing GitHub Release. The workflow intentionally fails if the
+release does not already exist, so create the curated release body manually and rerun the workflow if
+the tag workflow reached the upload step first. The asset names are fixed because the install command
+and `optsidian update` rely on them.
 
 After the release is published, CI has uploaded assets, and a smoke test passes,
 clear `docs/CHANGELOG.md` back to its template in a follow-up commit:
@@ -126,9 +130,13 @@ OPTSIDIAN_OBSIDIAN_BIN=/path/to/obsidian dist/optsidian files
 
 Tests use this variable to point at a fake Obsidian executable.
 
+The binary is spawned directly, never through a shell, so arguments arrive exactly as given. On Windows
+it must be a program (the default resolves to `Obsidian.com`), not a `.cmd` or `.bat` wrapper.
+The native CLI honours `vault=<name>` only before the command.
+
 ## CLI Vault Resolution
 
-Implemented file commands resolve `vault-path=<path>` first, then `OPTSIDIAN_VAULT_PATH`, then native `obsidian vault info=path` with optional `vault=<name>`. Fixed vault paths are only for Optsidian-implemented commands; delegated native commands still require the Obsidian GUI/native CLI context.
+Implemented file commands resolve `vault-path=<path>` first, then `OPTSIDIAN_VAULT_PATH`, then native `obsidian [vault=<name>] vault info=path`. Fixed vault paths are only for Optsidian-implemented commands; delegated native commands still require the Obsidian GUI/native CLI context.
 
 `open-gui` is an implemented CLI command that launches the `obsidian://open` URI through the OS opener. `vault-path=<path>` becomes `obsidian://open?path=<path>`. Set `OPTSIDIAN_OBSIDIAN_APP_BIN` in tests or unusual environments to bypass the OS URI opener and run a specific app binary.
 

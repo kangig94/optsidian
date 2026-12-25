@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fsyncDirSync, fsyncFileSync } from '../../core/private-path.js';
+import { replaceByRename } from '../../replace-by-rename.js';
 import type { CurrentWriterToken } from '../../core/lifecycle/conditional-commit.js';
 import type { SearchAnalyzerIdentity } from '../../core/search/analyzer.js';
 import type {
@@ -94,7 +95,7 @@ type EditionRecordEnvelope = {
 
 export async function durableRename(from: string, to: string): Promise<void> {
   await fs.promises.mkdir(path.dirname(to), { recursive: true });
-  await fs.promises.rename(from, to);
+  await replaceByRename(from, to);
 }
 
 export { fsyncDirSync, fsyncFileSync };

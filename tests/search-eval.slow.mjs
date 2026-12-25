@@ -278,6 +278,9 @@ test('search:eval failure report summarizes failure classifications', () => {
         ...process.env,
         XDG_RUNTIME_DIR: tempRoot('optsidian-failure-report-runtime-'),
         XDG_CACHE_HOME: tempRoot('optsidian-failure-report-cache-'),
+        // The default provider would download its 2 GB model into that empty cache first.
+        OPTSIDIAN_SEARCH_EMBEDDING_PROVIDER: 'deterministic-hash',
+        OPTSIDIAN_SEARCH_DAEMON_IDLE_MS: '5000',
       },
     },
   );
@@ -332,6 +335,7 @@ test('search:eval index benchmark reports cache and action timings', () => {
         XDG_RUNTIME_DIR: tempRoot('optsidian-index-bench-runtime-'),
         XDG_CACHE_HOME: tempRoot('optsidian-index-bench-cache-'),
         OPTSIDIAN_SEARCH_EMBEDDING_PROVIDER: 'deterministic-hash',
+        OPTSIDIAN_SEARCH_DAEMON_IDLE_MS: '5000',
       },
     },
   );
@@ -356,5 +360,5 @@ test('search:eval index benchmark reports cache and action timings', () => {
   );
   assert.match(report.actions[0].snapshotId, /^[0-9a-f]{64}$/);
   assert.ok(report.cache.after.byteCount > 0);
-  assert.equal(report.daemonReady.ok, true);
+  assert.equal(report.daemonReady.ok, true, report.daemonReady.error);
 });

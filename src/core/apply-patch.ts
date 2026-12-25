@@ -1,9 +1,11 @@
 import fs from 'node:fs';
 import { UsageError } from '../errors.js';
-import { resolveVaultPath, type SafePath } from './path.js';
-import { simpleDiff } from './text.js';
-import { atomicWriteFile } from './write-file.js';
+import { entryKey, pathKey, resolveVaultPath, type SafePath } from './path.js';
+import { readUtf8Exact, simpleDiff, toLf, usesCrlf } from './text.js';
+import { assertUnchanged, atomicWriteFile } from './write-file.js';
 import type { ChangeCode, MutationResult, PatchParams } from './types.js';
+import { canonicalPath } from '../canonical-path.js';
+import { removeFileSync, replaceByRenameSync } from '../replace-by-rename.js';
 
 type AddHunk = { kind: 'add'; path: string; contents: string };
 type DeleteHunk = { kind: 'delete'; path: string };
@@ -24,23 +26,22 @@ type Change = {
   diff?: string;
 };
 
+type PlannedChange = { change: Change; write: () => void };
+
 export function applyVaultPatch(vaultRoot: string, params: PatchParams): MutationResult {
   const hunks = parsePatch(params.patch);
   if (hunks.length === 0) throw new UsageError('No files were modified.');
 
-  const changes: Change[] = [];
-  const overlay = new Map<string, string | undefined>();
-
-  for (const hunk of hunks) {
-    const change = applyHunk(hunk, vaultRoot, Boolean(params.dryRun), overlay);
-    changes.push(change);
-  }
+  // Every hunk is checked before the first write, so a patch that cannot apply changes nothing.
+  const overlay: Overlay = new Map();
+  const planned = hunks.map((hunk) => planHunk(hunk, vaultRoot, overlay));
+  if (!params.dryRun) for (const { write } of planned) write();
 
   return {
     ok: true,
     command: 'apply_patch',
     dryRun: Boolean(params.dryRun),
-    changes: changes.map((change) => ({
+    changes: planned.map(({ change }) => ({
       ...change,
       diff:
         change.before !== undefined && change.after !== undefined && change.before !== change.after
@@ -170,77 +171,101 @@ function parseUpdateChunk(
   return { chunk, nextIndex: index };
 }
 
-function applyHunk(hunk: Hunk, vaultRoot: string, dryRun: boolean, overlay: Map<string, string | undefined>): Change {
+// What earlier hunks of this patch left at each path, keyed by `entryKey`.
+type Overlay = Map<string, string | undefined>;
+
+function planHunk(hunk: Hunk, vaultRoot: string, overlay: Overlay): PlannedChange {
+  const target = resolveVaultPath(vaultRoot, hunk.path);
+
   if (hunk.kind === 'add') {
-    const target = resolveVaultPath(vaultRoot, hunk.path);
-    const before = readIfExists(target.abs, overlay);
-    if (before !== undefined) {
-      throw new UsageError(`Refusing to add existing file: ${target.rel}`);
-    }
-    overlay.set(target.abs, hunk.contents);
-    if (!dryRun) atomicWriteFile(target.abs, hunk.contents);
-    return { code: 'A', path: target.rel, before: '', after: hunk.contents };
+    if (existsAfterOverlay(target, overlay)) throw new UsageError(`Refusing to add existing file: ${target.rel}`);
+    overlay.set(entryKey(target.abs), hunk.contents);
+    return {
+      change: { code: 'A', path: target.rel, before: '', after: hunk.contents },
+      write: () => {
+        atomicWriteFile(target.abs, hunk.contents, null);
+      },
+    };
   }
+
+  if (!existsAfterOverlay(target, overlay)) throw new UsageError(`Path does not exist: ${hunk.path}`);
 
   if (hunk.kind === 'delete') {
-    const target = resolveVaultPath(vaultRoot, hunk.path, { mustExist: true });
-    const stat = fs.statSync(target.abs);
-    if (stat.isDirectory()) throw new UsageError(`Failed to delete file ${target.rel}: path is a directory`);
-    const before = readRequired(target, overlay);
-    overlay.set(target.abs, undefined);
-    if (!dryRun) fs.unlinkSync(target.abs);
-    return { code: 'D', path: target.rel, before, after: '' };
+    // Any file can be deleted, so this text is only for the report and may be a lossy decode.
+    const before = overlay.get(entryKey(target.abs)) ?? readForDelete(target);
+    overlay.set(entryKey(target.abs), undefined);
+    return {
+      change: { code: 'D', path: target.rel, before, after: '' },
+      write: () => {
+        removeFileSync(target.abs, () => {
+          assertUnchanged(target.abs, before);
+        });
+      },
+    };
   }
 
-  const source = resolveVaultPath(vaultRoot, hunk.path, { mustExist: true });
-  const before = readRequired(source, overlay);
-  const after = applyChunks(before, source.rel, hunk.chunks);
-  if (hunk.movePath) {
-    const dest = resolveVaultPath(vaultRoot, hunk.movePath);
-    if (dest.abs === source.abs || sameExistingFile(source.abs, dest.abs)) {
-      overlay.set(source.abs, after);
-      if (!dryRun) atomicWriteFile(source.abs, after);
-      return { code: 'M', path: source.rel, before, after };
-    }
-    if (existsAfterOverlay(dest.abs, overlay)) {
-      throw new UsageError(`Refusing to move over existing file: ${dest.rel}`);
-    }
-    overlay.set(dest.abs, after);
-    overlay.set(source.abs, undefined);
-    if (!dryRun) {
-      atomicWriteFile(dest.abs, after);
-      fs.unlinkSync(source.abs);
-    }
-    return { code: 'M', path: dest.rel, before, after };
-  }
+  const before = overlay.get(entryKey(target.abs)) ?? readUtf8Exact(target.abs, target.rel);
+  const after = applyChunks(before, target.rel, hunk.chunks);
+  if (hunk.movePath) return planMove(target, resolveVaultPath(vaultRoot, hunk.movePath), before, after, overlay);
 
-  overlay.set(source.abs, after);
-  if (!dryRun) atomicWriteFile(source.abs, after);
-  return { code: 'M', path: source.rel, before, after };
+  overlay.set(entryKey(target.abs), after);
+  return {
+    change: { code: 'M', path: target.rel, before, after },
+    write: () => {
+      atomicWriteFile(target.abs, after, before);
+    },
+  };
+}
+
+function planMove(source: SafePath, dest: SafePath, before: string, after: string, overlay: Overlay): PlannedChange {
+  if (dest.abs === source.abs || sameExistingFile(source.abs, dest.abs)) {
+    overlay.set(entryKey(source.abs), after);
+    // `a.md` to `A.md`: one file on Windows, and only its name changes.
+    const caseOnly = dest.abs !== source.abs && pathKey(dest.abs) === pathKey(source.abs);
+    return {
+      change: { code: 'M', path: caseOnly ? dest.rel : source.rel, before, after },
+      write: () => {
+        atomicWriteFile(source.abs, after, before);
+        if (caseOnly) replaceByRenameSync(source.abs, dest.abs);
+      },
+    };
+  }
+  if (existsAfterOverlay(dest, overlay)) throw new UsageError(`Refusing to move over existing file: ${dest.rel}`);
+  overlay.set(entryKey(dest.abs), after);
+  overlay.set(entryKey(source.abs), undefined);
+  return {
+    change: { code: 'M', path: dest.rel, before, after },
+    write: () => {
+      atomicWriteFile(dest.abs, after, null);
+      removeFileSync(source.abs, () => {
+        assertUnchanged(source.abs, before);
+      });
+    },
+  };
 }
 
 function sameExistingFile(left: string, right: string): boolean {
   if (!fs.existsSync(left) || !fs.existsSync(right)) return false;
-  return fs.realpathSync(left) === fs.realpathSync(right);
+  return canonicalPath(left) === canonicalPath(right);
 }
 
-function readIfExists(filePath: string, overlay: Map<string, string | undefined>): string | undefined {
-  if (overlay.has(filePath)) return overlay.get(filePath);
-  return fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : undefined;
+function existsAfterOverlay(target: SafePath, overlay: Overlay): boolean {
+  if (overlay.has(entryKey(target.abs))) return overlay.get(entryKey(target.abs)) !== undefined;
+  return fs.existsSync(target.abs);
 }
 
-function existsAfterOverlay(filePath: string, overlay: Map<string, string | undefined>): boolean {
-  if (overlay.has(filePath)) return overlay.get(filePath) !== undefined;
-  return fs.existsSync(filePath);
-}
-
-function readRequired(target: SafePath, overlay: Map<string, string | undefined>): string {
-  const text = readIfExists(target.abs, overlay);
-  if (text === undefined) throw new UsageError(`Failed to read file to update ${target.rel}`);
-  return text;
+function readForDelete(target: SafePath): string {
+  if (fs.statSync(target.abs).isDirectory()) {
+    throw new UsageError(`Failed to delete file ${target.rel}: path is a directory`);
+  }
+  return fs.readFileSync(target.abs, 'utf8');
 }
 
 function applyChunks(text: string, label: string, chunks: UpdateChunk[]): string {
+  // A patch says nothing about line endings, so a CRLF note is matched as LF and saved as CRLF again.
+  if (usesCrlf(text)) {
+    return applyChunks(toLf(text), label, chunks).replaceAll('\n', '\r\n');
+  }
   const original = text.split('\n');
   if (original.at(-1) === '') original.pop();
   const replacements: { start: number; oldLength: number; newLines: string[] }[] = [];

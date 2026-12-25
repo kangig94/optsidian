@@ -13,6 +13,7 @@ import {
 import { RuntimeError } from '../errors.js';
 import { DEFAULT_HTTP_RESPONSE_MAX_BYTES, formatByteSize } from '../limits.js';
 import { OPTSIDIAN_VERSION } from '../version.js';
+import { replaceByRenameSync } from '../replace-by-rename.js';
 
 // Shared GitHub HTTP layer: a small GET that tolerates redirects and proxy environments
 // (curl fallback) and carries a GitHub Accept header. Callers opt into auth when they need
@@ -55,9 +56,6 @@ export async function downloadFileStreaming(
   const sendAuth = options.sendAuth ?? true;
   const maxBytes = options.maxBytes ?? DEFAULT_HTTP_RESPONSE_MAX_BYTES;
   if (hasProxyEnv(env)) {
-    if (!hasCommand('curl', env)) {
-      throw new RuntimeError('Proxy environment detected, but curl is not available for optsidian network access.');
-    }
     await downloadFileStreamingWithCurl(url, targetPath, env, accept, sendAuth, redirects, maxBytes, options.timeoutMs);
     return;
   }
@@ -80,9 +78,6 @@ export async function requestBuffer(
   const sendAuth = options.sendAuth ?? true;
   const maxBytes = options.maxBytes ?? DEFAULT_HTTP_RESPONSE_MAX_BYTES;
   if (hasProxyEnv(env)) {
-    if (!hasCommand('curl', env)) {
-      throw new RuntimeError('Proxy environment detected, but curl is not available for optsidian network access.');
-    }
     // curl -fsSL drops Authorization on a cross-host redirect by default, so an asset's
     // signed CDN URL is reached without our token.
     return requestBufferWithCurl(url, env, accept, sendAuth, redirects, maxBytes, options.timeoutMs);
@@ -110,6 +105,8 @@ async function requestBufferDirect(
           method: 'GET',
           headers: githubHeaders(env, accept, sendAuth, credentialHostForUrl(target)),
           agent: false,
+          // As an option it also covers connecting; `request.setTimeout` starts only once connected.
+          timeout: timeoutMs,
         },
         (res) => {
           let settled = false;
@@ -154,11 +151,9 @@ async function requestBufferDirect(
           });
         },
       );
-      if (timeoutMs !== undefined) {
-        request.setTimeout(timeoutMs, () => {
-          request.destroy(new RuntimeError(`Timed out fetching ${url}`));
-        });
-      }
+      request.on('timeout', () => {
+        request.destroy(new RuntimeError(`Timed out fetching ${url}`));
+      });
       request.on('error', reject);
       request.end();
     },
@@ -215,6 +210,7 @@ async function downloadFileStreamingDirect(
           method: 'GET',
           headers: githubHeaders(env, accept, sendAuth, credentialHostForUrl(target)),
           agent: false,
+          timeout: timeoutMs,
         },
         (res) => {
           const statusCode = res.statusCode ?? 0;
@@ -276,11 +272,9 @@ async function downloadFileStreamingDirect(
           res.pipe(stream);
         },
       );
-      if (timeoutMs !== undefined) {
-        request.setTimeout(timeoutMs, () => {
-          request.destroy(new RuntimeError(`Timed out fetching ${url}`));
-        });
-      }
+      request.on('timeout', () => {
+        request.destroy(new RuntimeError(`Timed out fetching ${url}`));
+      });
       request.on('error', reject);
       request.end();
     });
@@ -296,7 +290,7 @@ async function downloadFileStreamingDirect(
       });
       return;
     }
-    fs.renameSync(output.tmpPath, path.resolve(targetPath));
+    replaceByRenameSync(output.tmpPath, path.resolve(targetPath));
     fs.chmodSync(path.resolve(targetPath), PRIVATE_FILE_MODE);
     keepOutput = true;
   } finally {
@@ -344,10 +338,8 @@ async function requestBufferWithCurl(
       args.push('-H', `Authorization: Bearer ${token}`);
     }
     args.push(url);
-    const result = spawnSync('curl', args, { env });
-    if (result.error) {
-      throw new RuntimeError(`Failed to execute curl: ${result.error.message}`);
-    }
+    const result = spawnSync('curl', args, { env, windowsHide: true });
+    if (result.error) throw curlFailedToStart(result.error);
     if ((result.status ?? 1) !== 0) {
       if (result.status === 63) {
         throw responseTooLargeError(url, maxBytes);
@@ -426,10 +418,8 @@ async function downloadFileStreamingWithCurl(
       args.push('-H', `Authorization: Bearer ${token}`);
     }
     args.push(url);
-    const result = spawnSync('curl', args, { env });
-    if (result.error) {
-      throw new RuntimeError(`Failed to execute curl: ${result.error.message}`);
-    }
+    const result = spawnSync('curl', args, { env, windowsHide: true });
+    if (result.error) throw curlFailedToStart(result.error);
     if ((result.status ?? 1) !== 0) {
       if (result.status === 63) {
         throw responseTooLargeError(url, maxBytes);
@@ -466,7 +456,7 @@ async function downloadFileStreamingWithCurl(
     }
     const stat = fs.statSync(output.tmpPath);
     if (stat.size > maxBytes) throw responseTooLargeError(url, maxBytes, stat.size);
-    fs.renameSync(output.tmpPath, path.resolve(targetPath));
+    replaceByRenameSync(output.tmpPath, path.resolve(targetPath));
     fs.chmodSync(path.resolve(targetPath), PRIVATE_FILE_MODE);
   } finally {
     fs.rmSync(headerPath, { force: true });
@@ -556,7 +546,7 @@ function resolveGithubToken(env: NodeJS.ProcessEnv, credentialHost: string): str
 function readLocalGithubToken(env: NodeJS.ProcessEnv, credentialHost: string): string | null {
   const credentialEnv = nonInteractiveCredentialEnv(env);
   const ghArgs = credentialHost === 'github.com' ? ['auth', 'token'] : ['auth', 'token', '--hostname', credentialHost];
-  const gh = spawnSync('gh', ghArgs, { env: credentialEnv, encoding: 'utf8' });
+  const gh = spawnSync('gh', ghArgs, { env: credentialEnv, encoding: 'utf8', windowsHide: true });
   if (!gh.error && (gh.status ?? 1) === 0) {
     const token = (gh.stdout ?? '').trim();
     if (token) return token;
@@ -565,6 +555,7 @@ function readLocalGithubToken(env: NodeJS.ProcessEnv, credentialHost: string): s
     env: credentialEnv,
     encoding: 'utf8',
     input: `protocol=https\nhost=${credentialHost}\n\n`,
+    windowsHide: true,
   });
   if (!cred.error && (cred.status ?? 1) === 0) {
     const match = /^password=(.+)$/m.exec(cred.stdout ?? '');
@@ -596,17 +587,10 @@ function hasProxyEnv(env: NodeJS.ProcessEnv): boolean {
   });
 }
 
-export function hasCommand(command: string, env: NodeJS.ProcessEnv): boolean {
-  const searchPath = env.PATH ? env.PATH : process.env.PATH ? process.env.PATH : '';
-  for (const entry of searchPath.split(path.delimiter)) {
-    if (!entry) continue;
-    const candidate = path.join(entry, command);
-    try {
-      fs.accessSync(candidate, fs.constants.X_OK);
-      return true;
-    } catch {
-      continue;
-    }
-  }
-  return false;
+function curlFailedToStart(error: NodeJS.ErrnoException): RuntimeError {
+  return new RuntimeError(
+    error.code === 'ENOENT'
+      ? 'Proxy environment detected, but curl is not available for optsidian network access.'
+      : `Failed to execute curl: ${error.message}`,
+  );
 }

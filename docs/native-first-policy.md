@@ -21,7 +21,7 @@ V1 treats these command families as native-sufficient:
 - Vault and workspace tools: `vault`, `vaults`, `workspace`
 - Plugin, theme, sync, history, template, hotkey, and developer commands, except custom-source `plugin:install`
 
-These commands are delegated exactly unless explicitly moved into the optimized set later.
+These commands are delegated exactly unless explicitly moved into the optimized set later. The one adjustment is that `vault=<name>` is moved before the command, the only position the native CLI honours.
 
 MCP exposes five tools: `command_map`, `command_run`, `write`, `edit`, and `apply_patch`.
 `command_run` is the native/CLI passthrough bridge for MCP clients; the mutation tools remain
@@ -54,7 +54,7 @@ These commands are added or extended because the native CLI does not provide an 
 - `update`
 - `plugin:install`
 
-`grep` is intentionally not named `search`: it is exact/regex line matching for evidence checks. `search` is note-level ranked discovery backed by an external cache index. `similarity` is a Retrieve-backed extension for dense/link note retrieval and ad-hoc text comparisons; unsupported historical filter/projection flags are rejected instead of silently ignored. Search defaults to lexical retrieval with full daemon coverage, so it does not load the vector model unless `retrieval=vector` or `retrieval=hybrid` is requested. Bounded coverage uses `coverage=bounded` with `budget-*` flags and surfaces warning labels in results.
+`grep` is intentionally not named `search`: it is exact/regex line matching for evidence checks. `search` is note-level ranked discovery backed by an external cache index. `similarity` is a Retrieve-backed extension for dense/link note retrieval and ad-hoc text comparisons; unsupported historical filter/projection flags are rejected instead of silently ignored. Search defaults to lexical retrieval with full daemon coverage, so it does not load the vector model unless `retrieval=vector` or `retrieval=hybrid` is requested. Vector search is off by default, so those two and `similarity` return an error until `OPTSIDIAN_SEARCH_EMBEDDING_PROVIDER` names a provider. Bounded coverage uses `coverage=bounded` with `budget-*` flags and surfaces warning labels in results.
 
 `frontmatter` does not replace native `property:*` commands. It provides an LLM-oriented structured editing surface with dry-run diffs, JSON values, MCP mutation support, and direct file fallback when native Obsidian vault resolution is unavailable.
 

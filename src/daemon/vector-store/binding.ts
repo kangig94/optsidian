@@ -1,5 +1,4 @@
 import fs from 'node:fs';
-import path from 'node:path';
 import { createRequire } from 'node:module';
 import { coralNeedleManagedBindingPath } from './artifact.js';
 import type {
@@ -73,14 +72,7 @@ function adaptNativeBinding(native: NativeCoralNeedleBinding): CoralNeedleBindin
 }
 
 function coralNeedleCandidates(): string[] {
-  const root = path.resolve(process.cwd(), '..', 'coral-needle');
-  const candidates = [
-    process.env.OPTSIDIAN_CORAL_NEEDLE_BINDING?.trim(),
-    managedBindingCandidate(),
-    path.join(root, 'build', 'coral-needle.node'),
-    path.join(root, 'build', 'Release', 'coral-needle.node'),
-    path.join(root, 'dist', 'coral-needle.node'),
-  ];
+  const candidates = [process.env.OPTSIDIAN_CORAL_NEEDLE_BINDING?.trim(), managedBindingCandidate()];
   return candidates.filter((candidate): candidate is string => typeof candidate === 'string' && candidate.length > 0);
 }
 

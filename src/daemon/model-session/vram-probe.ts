@@ -100,12 +100,13 @@ async function probeFreeBytes(options: {
   freeMemoryBytes: () => number;
   timeoutMs: number;
 }): Promise<number> {
-  if (options.platform === 'linux') return probeLinuxFreeBytes(options.exec, options.timeoutMs);
+  if (options.platform === 'linux' || options.platform === 'win32')
+    return probeNvidiaFreeBytes(options.exec, options.timeoutMs);
   if (options.platform === 'darwin') return safeFreemem(options.freeMemoryBytes);
   return 0;
 }
 
-async function probeLinuxFreeBytes(exec: VramProbeExec, timeoutMs = VRAM_PROBE_TIMEOUT_MS): Promise<number> {
+async function probeNvidiaFreeBytes(exec: VramProbeExec, timeoutMs = VRAM_PROBE_TIMEOUT_MS): Promise<number> {
   return parseNvidiaSmiFreeMemoryBytes(
     await execWithTimeout(exec, NVIDIA_SMI_COMMAND, NVIDIA_SMI_FREE_MEMORY_ARGS, timeoutMs),
   );
@@ -124,6 +125,7 @@ function defaultExec(command: string, args: readonly string[], options: { signal
   return new Promise((resolve, reject) => {
     const child = spawn(command, [...args], {
       stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
     });
     const stdout: Buffer[] = [];
     let settled = false;

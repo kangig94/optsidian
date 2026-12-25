@@ -2,7 +2,6 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { ensurePrivateDirSync, writePrivateFileAtomicSync } from '../core/private-path.js';
 import { createProcessToken, isAlive, processTokenEquals, type ProcessToken } from '../core/lifecycle/process-token.js';
 import type { CurrentWriterToken, TenancyFenceProvider } from '../core/lifecycle/conditional-commit.js';
@@ -15,6 +14,8 @@ import {
   type TenancySlot,
   type TenancyRecord,
 } from './protocol.js';
+import { cliEntryScript } from '../entry-scripts.js';
+import { canonicalPathOrResolved } from '../canonical-path.js';
 
 export const OWNER_RECORD_FIELDS = [
   'slot',
@@ -215,10 +216,7 @@ export function defaultSearchDaemonRuntimeDir(env: NodeJS.ProcessEnv = process.e
 
 export function defaultSearchDaemonBinaryPath(env: NodeJS.ProcessEnv = process.env): string {
   const override = env.OPTSIDIAN_SEARCH_DAEMON_BINARY?.trim();
-  if (override) return path.resolve(override);
-  const argvBinary = process.argv[1];
-  if (argvBinary) return path.resolve(argvBinary);
-  return fileURLToPath(import.meta.url);
+  return canonicalPathOrResolved(override ? override : cliEntryScript());
 }
 
 export function currentUid(): number {
@@ -230,7 +228,7 @@ export function randomIncarnationId(): string {
 }
 
 export function computeRuntimeHash(binaryPath: string, protocolVersion = SEARCH_DAEMON_PROTOCOL_VERSION): string {
-  const resolved = resolveExistingPath(binaryPath);
+  const resolved = canonicalPathOrResolved(binaryPath);
   return sha256(`${resolved}\0protocol:${protocolVersion}`);
 }
 
@@ -270,10 +268,14 @@ export function randomSocketNonce(): string {
 
 export function socketPathForOwner(runtimeDir: string, desired: DesiredOwnerIdentity, nonce?: string): string {
   const suffix = nonce ? `-${nonce}` : '';
-  const name = `${daemonSocketStem(desired)}${suffix}.sock`;
+  const stem = daemonSocketStem(desired);
+  const runtimeId = sha256(path.resolve(runtimeDir)).slice(0, 12);
+  // Windows has no filesystem sockets. Pipe names are machine-global, so the runtime dir goes into the name.
+  if (process.platform === 'win32') return `\\\\.\\pipe\\${stem}-${runtimeId}${suffix}`;
+  const name = `${stem}${suffix}.sock`;
   const candidate = path.join(runtimeDir, name);
   if (candidate.length < 100) return candidate;
-  const socketDir = path.join(os.tmpdir(), `od-${desired.uid}-${sha256(path.resolve(runtimeDir)).slice(0, 12)}`);
+  const socketDir = path.join(os.tmpdir(), `od-${desired.uid}-${runtimeId}`);
   ensurePrivateDirSync(socketDir, 'Optsidian search daemon socket directory');
   return path.join(socketDir, name);
 }
@@ -284,6 +286,8 @@ export async function sweepStaleDaemonSockets(
   keepSocketPath: string,
   probe: (socketPath: string) => Promise<'listening' | 'refused' | 'missing' | 'unavailable'>,
 ): Promise<void> {
+  // A named pipe vanishes with its process, so Windows leaves nothing to sweep.
+  if (process.platform === 'win32') return;
   const ownerPath = path.join(runtimeDir, `${ownerRegistryStem(desired)}.owner`);
   const socketDir = path.dirname(keepSocketPath);
   const stem = daemonSocketStem(desired);
@@ -1228,15 +1232,6 @@ function isSlot(value: unknown): value is TenancySlot {
 
 function ownerPulsePath(ownerPath: string): string {
   return `${ownerPath}.pulse`;
-}
-
-function resolveExistingPath(filePath: string): string {
-  const resolved = path.resolve(filePath);
-  try {
-    return fs.realpathSync(resolved);
-  } catch {
-    return resolved;
-  }
 }
 
 function sha256(value: string | Buffer): string {

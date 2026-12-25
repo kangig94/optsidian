@@ -1773,3 +1773,280 @@ test('core apply_patch refuses unsafe overwrites', async () => {
   assert.equal(fs.readFileSync(path.join(vault, 'source.md'), 'utf8'), 'source\n');
   assert.equal(fs.readFileSync(path.join(vault, 'target.md'), 'utf8'), 'target\n');
 });
+
+test('recursive copy refuses a link inside the destination that leads out of the vault', async () => {
+  const { copyVaultPath } = await core();
+  const vault = tempVault();
+  const outside = tempVault();
+  fs.mkdirSync(path.join(vault, 'from', 'link'), { recursive: true });
+  fs.writeFileSync(path.join(vault, 'from', 'link', 'x.md'), 'x');
+  fs.mkdirSync(path.join(vault, 'to'));
+  fs.symlinkSync(outside, path.join(vault, 'to', 'link'), 'junction');
+
+  assert.throws(
+    () => copyVaultPath(vault, { from: 'from', to: 'to', recursive: true, overwrite: true }),
+    /resolves outside the vault/,
+  );
+  assert.deepEqual(fs.readdirSync(outside), []);
+});
+
+test('recursive copy refuses a folder that holds a link, before it writes anything', async () => {
+  const { copyVaultPath } = await core();
+  const vault = tempVault();
+  const outside = tempVault();
+  fs.writeFileSync(path.join(outside, 'secret.md'), 'secret');
+  fs.mkdirSync(path.join(vault, 'from'));
+  fs.writeFileSync(path.join(vault, 'from', 'a.md'), 'a');
+  fs.symlinkSync(outside, path.join(vault, 'from', 'link'), 'junction');
+
+  for (const dryRun of [true, false]) {
+    assert.throws(
+      () => copyVaultPath(vault, { from: 'from', to: 'to', recursive: true, dryRun }),
+      /not links: from\/link/,
+    );
+  }
+  assert.equal(fs.existsSync(path.join(vault, 'to')), false);
+});
+
+test('a patch that cannot apply leaves its earlier changes undone', async () => {
+  const { applyVaultPatch } = await core();
+  const vault = tempVault();
+  fs.writeFileSync(path.join(vault, 'old.md'), 'old\n');
+  fs.writeFileSync(path.join(vault, 'taken.md'), 'taken\n');
+  const cases = [
+    ['taken.md', /Refusing to add existing file: taken\.md/],
+    ['taken.md/child.md', /Path parent is not a directory/],
+    ...(process.platform === 'win32' ? [['Why?.md', /not a valid Windows file name/]] : []),
+  ];
+
+  for (const [added, error] of cases) {
+    const patch = `*** Begin Patch\n*** Delete File: old.md\n*** Add File: ${added}\n+new\n*** End Patch`;
+    assert.throws(() => applyVaultPatch(vault, { patch }), error);
+  }
+
+  assert.equal(fs.readFileSync(path.join(vault, 'old.md'), 'utf8'), 'old\n');
+});
+
+test('later hunks of a patch build on earlier ones, in a dry run too', async () => {
+  const { applyVaultPatch } = await core();
+  const vault = tempVault();
+  fs.writeFileSync(path.join(vault, 'a.md'), 'first\n');
+  const patch = `*** Begin Patch
+*** Delete File: a.md
+*** Add File: a.md
++second
+*** Update File: a.md
+*** Move to: b.md
+@@
+-second
++third
+*** End Patch`;
+
+  const preview = applyVaultPatch(vault, { patch, dryRun: true });
+  assert.deepEqual(fs.readdirSync(vault), ['a.md']);
+  const applied = applyVaultPatch(vault, { patch });
+
+  assert.deepEqual(applied.changes, preview.changes);
+  assert.deepEqual(fs.readdirSync(vault), ['b.md']);
+  assert.equal(fs.readFileSync(path.join(vault, 'b.md'), 'utf8'), 'third\n');
+});
+
+test('one patch can reach a note through a linked folder and directly', async () => {
+  const { applyVaultPatch } = await core();
+  const vault = tempVault();
+  fs.mkdirSync(path.join(vault, 'notes'));
+  fs.writeFileSync(path.join(vault, 'notes', 'a.md'), 'one\ntwo\n');
+  fs.symlinkSync(path.join(vault, 'notes'), path.join(vault, 'alias'), 'junction');
+  const update = (file, from, to) => `*** Update File: ${file}\n@@\n-${from}\n+${to}\n`;
+
+  applyVaultPatch(vault, {
+    patch: `*** Begin Patch\n${update('notes/a.md', 'one', '1')}${update('alias/a.md', 'two', '2')}*** End Patch`,
+  });
+
+  assert.equal(fs.readFileSync(path.join(vault, 'notes', 'a.md'), 'utf8'), '1\n2\n');
+});
+
+test('a patch deletes a file that is not UTF-8', async () => {
+  const { applyVaultPatch } = await core();
+  const vault = tempVault();
+  fs.writeFileSync(path.join(vault, 'image.png'), Buffer.from([0x89, 0x50, 0xff]));
+
+  applyVaultPatch(vault, { patch: '*** Begin Patch\n*** Delete File: image.png\n*** End Patch' });
+
+  assert.deepEqual(fs.readdirSync(vault), []);
+});
+
+test('a multi-line replacement matches a CRLF note and keeps its line endings', async () => {
+  const { editVaultFile } = await core();
+  const vault = tempVault();
+  const note = path.join(vault, 'crlf.md');
+  fs.writeFileSync(note, 'one\r\ntwo\r\nthree\r\n');
+
+  await editVaultFile(vault, {
+    path: 'crlf.md',
+    selector: { kind: 'replace', value: 'one\ntwo' },
+    replacement: '1\n2',
+  });
+
+  await editVaultFile(vault, {
+    path: 'crlf.md',
+    selector: { kind: 'regex', value: '\\nthree' },
+    replacement: '\n3',
+  });
+
+  assert.equal(fs.readFileSync(note, 'utf8'), '1\r\n2\r\n3\r\n');
+});
+
+test('a vault at the root of a drive accepts the paths inside it', async () => {
+  const { resolveVaultPath } = await import('../src/core/path.ts');
+  const { root } = path.parse(os.tmpdir());
+
+  assert.equal(resolveVaultPath(root, 'optsidian-missing/note.md').rel, 'optsidian-missing/note.md');
+});
+
+test('copy cannot copy a directory into itself, even through a link or a name that starts with dots', async () => {
+  const { copyVaultPath } = await core();
+  const vault = tempVault();
+  fs.mkdirSync(path.join(vault, 'notes'));
+  fs.writeFileSync(path.join(vault, 'notes', 'a.md'), 'a\n');
+  fs.symlinkSync(path.join(vault, 'notes'), path.join(vault, 'alias'), 'junction');
+
+  for (const to of ['notes', 'notes/copy', 'notes/..copy', 'alias/copy', 'alias/new/copy']) {
+    assert.throws(
+      () => copyVaultPath(vault, { from: 'notes', to, recursive: true, overwrite: true }),
+      /into itself/,
+      to,
+    );
+  }
+  assert.deepEqual(fs.readdirSync(path.join(vault, 'notes')), ['a.md']);
+
+  copyVaultPath(vault, { from: 'notes', to: 'notes-copy', recursive: true });
+  assert.equal(fs.readFileSync(path.join(vault, 'notes-copy', 'a.md'), 'utf8'), 'a\n');
+});
+
+// Creating a file link needs a privilege on Windows that a normal account lacks.
+test('copying a link over the note it names keeps the note', { skip: process.platform === 'win32' }, async () => {
+  const { copyVaultPath } = await core();
+  const vault = tempVault();
+  const note = path.join(vault, 'note.md');
+  fs.writeFileSync(note, 'text\n');
+  fs.symlinkSync(note, path.join(vault, 'link.md'));
+
+  copyVaultPath(vault, { from: 'link.md', to: 'note.md', overwrite: true });
+
+  assert.equal(fs.lstatSync(note).isSymbolicLink(), false);
+  assert.equal(fs.readFileSync(note, 'utf8'), 'text\n');
+});
+
+test('edits refuse a note in another encoding instead of destroying it', async () => {
+  const { applyVaultPatch, editVaultFile } = await core();
+  const vault = tempVault();
+  const note = path.join(vault, 'cp949.md');
+  const bytes = Buffer.from([0xb0, 0xed, 0xbe, 0xe7, 0xc0, 0xcc, 0x0a, 0x6f, 0x6c, 0x64, 0x0a]);
+  fs.writeFileSync(note, bytes);
+  const patch = '*** Begin Patch\n*** Update File: cp949.md\n@@\n-old\n+new\n*** End Patch';
+
+  await assert.rejects(
+    editVaultFile(vault, { path: 'cp949.md', selector: { kind: 'replace', value: 'old' }, replacement: 'new' }),
+    /not valid UTF-8/,
+  );
+  assert.throws(() => applyVaultPatch(vault, { patch }), /not valid UTF-8/);
+
+  assert.deepEqual(fs.readFileSync(note), bytes);
+});
+
+test('a patch applies to a CRLF note and keeps its line endings', async () => {
+  const { applyVaultPatch } = await core();
+  const vault = tempVault();
+  const note = path.join(vault, 'crlf.md');
+  fs.writeFileSync(note, '# Title\r\nold\r\nlast\r\n');
+
+  applyVaultPatch(vault, {
+    patch: '*** Begin Patch\n*** Update File: crlf.md\n@@ # Title\n-old\n+new\n+more\n last\n*** End Patch',
+  });
+
+  assert.equal(fs.readFileSync(note, 'utf8'), '# Title\r\nnew\r\nmore\r\nlast\r\n');
+});
+
+test('Windows: a move that changes only case renames the note', { skip: process.platform !== 'win32' }, async () => {
+  const { applyVaultPatch } = await core();
+  const vault = tempVault();
+  fs.writeFileSync(path.join(vault, 'note.md'), 'old\n');
+
+  const result = applyVaultPatch(vault, {
+    patch: '*** Begin Patch\n*** Update File: note.md\n*** Move to: Note.md\n@@\n-old\n+new\n*** End Patch',
+  });
+
+  assert.equal(result.changes[0].path, 'Note.md');
+  assert.deepEqual(fs.readdirSync(vault), ['Note.md']);
+  assert.equal(fs.readFileSync(path.join(vault, 'Note.md'), 'utf8'), 'new\n');
+});
+
+test('recursive overwrite copy replaces matching files and keeps the others', async () => {
+  const { copyVaultPath } = await core();
+  const vault = tempVault();
+  fs.mkdirSync(path.join(vault, 'from', 'sub'), { recursive: true });
+  fs.mkdirSync(path.join(vault, 'to', 'sub'), { recursive: true });
+  fs.writeFileSync(path.join(vault, 'from', 'sub', 'a.md'), 'new');
+  fs.writeFileSync(path.join(vault, 'to', 'sub', 'a.md'), 'old');
+  fs.writeFileSync(path.join(vault, 'to', 'sub', 'keep.md'), 'keep');
+
+  copyVaultPath(vault, { from: 'from', to: 'to', recursive: true, overwrite: true });
+
+  assert.deepEqual(fs.readdirSync(path.join(vault, 'to', 'sub')).sort(), ['a.md', 'keep.md']);
+  assert.equal(fs.readFileSync(path.join(vault, 'to', 'sub', 'a.md'), 'utf8'), 'new');
+});
+
+test(
+  'Windows: a copy that cannot replace the destination keeps it',
+  { skip: process.platform !== 'win32' },
+  async () => {
+    const { copyVaultPath } = await core();
+    const vault = tempVault();
+    fs.writeFileSync(path.join(vault, 'a.md'), 'new');
+    fs.writeFileSync(path.join(vault, 'b.md'), 'old');
+    const reader = fs.openSync(path.join(vault, 'b.md'), 'r');
+    try {
+      assert.throws(() => copyVaultPath(vault, { from: 'a.md', to: 'b.md', overwrite: true }), { code: 'EPERM' });
+    } finally {
+      fs.closeSync(reader);
+    }
+    assert.equal(fs.readFileSync(path.join(vault, 'b.md'), 'utf8'), 'old');
+    assert.deepEqual(fs.readdirSync(vault).sort(), ['a.md', 'b.md']);
+  },
+);
+
+test('Windows: paths stored under another name are rejected', { skip: process.platform !== 'win32' }, async () => {
+  const { writeVaultFile } = await core();
+  const vault = tempVault();
+  for (const name of ['a.md:hidden', 'a.md.', 'a.md ', 'folder./a.md']) {
+    assert.throws(() => writeVaultFile(vault, { path: name, content: 'x' }), /not a valid Windows file name/, name);
+  }
+  assert.deepEqual(fs.readdirSync(vault), []);
+});
+
+test('Windows: a patch that varies file name case edits one file', { skip: process.platform !== 'win32' }, async () => {
+  const { applyVaultPatch } = await core();
+  const vault = tempVault();
+  fs.writeFileSync(path.join(vault, 'a.md'), 'one\ntwo\nthree\n');
+  const update = (name, from, to) => `*** Update File: ${name}\n@@\n-${from}\n+${to}\n`;
+
+  applyVaultPatch(vault, {
+    patch: `*** Begin Patch\n${update('a.md', 'one', '1')}${update('A.md', 'two', '2')}${update('a.md', 'three', '3')}*** End Patch\n`,
+  });
+
+  assert.equal(fs.readFileSync(path.join(vault, 'a.md'), 'utf8'), '1\n2\n3\n');
+});
+
+test(
+  'Windows: spellings of one vault path share one search store',
+  { skip: process.platform !== 'win32' },
+  async () => {
+    const { searchStoreCachePaths } = await import('../src/daemon/search-store/cache-paths.ts');
+    const vault = tempVault();
+    assert.equal(
+      searchStoreCachePaths(vault.toUpperCase()).rootDir,
+      searchStoreCachePaths(vault.toLowerCase()).rootDir,
+    );
+  },
+);

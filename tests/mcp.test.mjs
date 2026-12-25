@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import test from 'node:test';
+import { writeFakeExecutable } from './helpers/fake-executable.mjs';
 
 const mcpBin = path.resolve('dist/optsidian-mcp');
 
@@ -58,7 +59,11 @@ function strippedGuiEnv(overrides = {}) {
 function mcpProcessEnv(overrides = {}) {
   return {
     ...process.env,
+    XDG_CACHE_HOME: path.join(tempRoot(), 'cache'),
+    OPTSIDIAN_SEARCH_DAEMON_RUNTIME_DIR: path.join(tempRoot(), 'daemon'),
     OPTSIDIAN_NO_UPDATE_CHECK: '1',
+    // The server boots a search daemon that outlives it; let that daemon exit soon after the test.
+    OPTSIDIAN_SEARCH_DAEMON_IDLE_MS: '1000',
     ...overrides,
   };
 }
@@ -116,16 +121,17 @@ Commands:
   dev:console           Show captured console messages\`);
   process.exit(0);
 }
-if (args[0] === "vault" && args[1] === "info=path") {
-  console.log(process.env.FAKE_VAULT);
+// Like the real CLI, honour vault= only before the command, and report an unknown name on stdout.
+const vault = args[0]?.startsWith("vault=") ? args[0].slice("vault=".length) : undefined;
+const command = vault === undefined ? args : args.slice(1);
+if (command[0] === "vault" && command[1] === "info=path") {
+  console.log(vault === "Missing" ? "Vault not found." : process.env.FAKE_VAULT);
   process.exit(0);
 }
 console.error("unexpected args: " + args.join(" "));
 process.exit(9);
 `;
-  fs.writeFileSync(fake, script);
-  fs.chmodSync(fake, 0o755);
-  return fake;
+  return writeFakeExecutable(fake, script);
 }
 
 function makeFailingObsidian(dir) {
@@ -134,9 +140,7 @@ function makeFailingObsidian(dir) {
 console.error("Obsidian is not running");
 process.exit(7);
 `;
-  fs.writeFileSync(fake, script);
-  fs.chmodSync(fake, 0o755);
-  return fake;
+  return writeFakeExecutable(fake, script);
 }
 
 function makeSwitchingObsidian(dir, stateFile) {
@@ -170,9 +174,7 @@ if (args[0] === "vault" && args[1] === "info=path") {
 console.error("unexpected args: " + args.join(" "));
 process.exit(9);
 `;
-  fs.writeFileSync(fake, script);
-  fs.chmodSync(fake, 0o755);
-  return fake;
+  return writeFakeExecutable(fake, script);
 }
 
 test('mcp command_map and write handlers preserve routing, preference guidance, and raw JSON payloads', async () => {
@@ -317,11 +319,17 @@ test('mcp config and native vault resolution use fake obsidian', async () => {
   const { resolveObsidianVaultRoot, resolveObsidianVaultRootWithFallback } = await import('../src/native/obsidian.ts');
 
   assert.deepEqual(parseMcpArgs([], { ...env, OPTSIDIAN_VAULT: 'EnvVault' }), {
+    action: 'serve',
     help: false,
     version: false,
     vaultPath: undefined,
   });
-  assert.deepEqual(parseMcpArgs(['--vault-path', vault], env), { help: false, version: false, vaultPath: vault });
+  assert.deepEqual(parseMcpArgs(['--vault-path', vault], env), {
+    action: 'serve',
+    help: false,
+    version: false,
+    vaultPath: vault,
+  });
   assert.throws(() => parseMcpArgs(['--vault', 'Work'], env), /Unknown optsidian-mcp argument: --vault/);
   assert.throws(() => parseMcpArgs(['--vault=Work'], env), /Unknown optsidian-mcp argument: --vault=Work/);
   assert.equal(resolveObsidianVaultRoot({ vault: 'Work', env }), vault);
@@ -334,7 +342,8 @@ test('mcp config and native vault resolution use fake obsidian', async () => {
     .trim()
     .split('\n')
     .map((line) => JSON.parse(line));
-  assert.deepEqual(calls.at(-1), ['vault', 'info=path', 'vault=Work']);
+  assert.deepEqual(calls.at(-1), ['vault=Work', 'vault', 'info=path']);
+  assert.throws(() => resolveObsidianVaultRoot({ vault: 'Missing', env }), /Obsidian vault not found: Missing/);
 });
 
 test('mcp fixed vault path is used when native resolve fails', async () => {

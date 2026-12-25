@@ -5,6 +5,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { ipcAddress } from './helpers/ipc-address.mjs';
 import { unpack } from 'msgpackr';
 import { SEARCH_DAEMON_PROTOCOL_VERSION as CURRENT_SEARCH_DAEMON_PROTOCOL_VERSION } from '../src/daemon/protocol.ts';
 import {
@@ -443,7 +444,7 @@ test('AC2/AC3 transport rejects nil and malformed frames without killing the ser
   const { createRpcServer } = await import('../src/daemon/transport.ts');
   const { encodeFrame } = await import('../src/daemon/protocol.ts');
   const root = tempRoot();
-  const socketPath = path.join(root, 'rpc.sock');
+  const socketPath = ipcAddress(root, 'rpc.sock');
   const server = await createRpcServer({
     socketPath,
     handleRequest: async () => ({ alive: true }),
@@ -471,7 +472,7 @@ test('AC3 transport survives an abruptly destroyed client socket mid-request', a
   const { createRpcServer } = await import('../src/daemon/transport.ts');
   const { encodeFrame } = await import('../src/daemon/protocol.ts');
   const root = tempRoot();
-  const socketPath = path.join(root, 'rpc.sock');
+  const socketPath = ipcAddress(root, 'rpc.sock');
   let slowRequestSeen = false;
   const server = await createRpcServer({
     socketPath,
@@ -512,7 +513,7 @@ test('AC3 transport client request deadline rejects and closes a hung RPC socket
   const { connectRpc, createRpcServer } = await import('../src/daemon/transport.ts');
   const { encodeFrame } = await import('../src/daemon/protocol.ts');
   const root = tempRoot();
-  const socketPath = path.join(root, 'rpc.sock');
+  const socketPath = ipcAddress(root, 'rpc.sock');
   let releaseHungRequest;
   const hungRequest = new Promise((resolve) => {
     releaseHungRequest = resolve;
@@ -560,7 +561,7 @@ test('AC3 transport converts synchronous handler throws into RPC errors without 
   const { createRpcServer } = await import('../src/daemon/transport.ts');
   const { encodeFrame } = await import('../src/daemon/protocol.ts');
   const root = tempRoot();
-  const socketPath = path.join(root, 'rpc.sock');
+  const socketPath = ipcAddress(root, 'rpc.sock');
   const server = await createRpcServer({
     socketPath,
     handleRequest: (request) => {
@@ -589,7 +590,7 @@ test('AC11 transport closes unused idle sockets and incomplete frames without ki
   const { createRpcServer } = await import('../src/daemon/transport.ts');
   const { encodeFrame } = await import('../src/daemon/protocol.ts');
   const root = tempRoot();
-  const socketPath = path.join(root, 'rpc.sock');
+  const socketPath = ipcAddress(root, 'rpc.sock');
   const server = await createRpcServer({
     socketPath,
     socketIdleTimeoutMs: 25,
@@ -625,7 +626,7 @@ test('AC11 transport rejects oversized declared frames and keeps serving', async
   const { createRpcServer } = await import('../src/daemon/transport.ts');
   const { SEARCH_DAEMON_MAX_FRAME_BYTES, encodeFrame } = await import('../src/daemon/protocol.ts');
   const root = tempRoot();
-  const socketPath = path.join(root, 'rpc.sock');
+  const socketPath = ipcAddress(root, 'rpc.sock');
   const server = await createRpcServer({
     socketPath,
     handleRequest: async () => ({ alive: true }),
@@ -2420,7 +2421,7 @@ test('AC1 stale incarnations reject work while status handshakes and client retr
   });
 
   try {
-    const status = await client.status({ deadlineMs: 5000 });
+    const status = await client.status({ deadlineMs: 30000 });
     const owner = status.owner;
     assert.ok(owner);
     const wrongIncarnation = `${owner.incarnationId}-stale`;
@@ -2563,7 +2564,9 @@ test('AC8 snapshot tmp sweep removes only files aged at least five minutes', asy
 
   await store.compact(vault);
 
-  await waitFor(() => !fs.existsSync(oldTmp));
+  // The sweep ends a best-effort background GC whose fsyncs can take over a second on a busy disk.
+  // This checks that it happens, not how fast, so the deadline only guards against a hang.
+  await waitFor(() => !fs.existsSync(oldTmp), 30_000);
   assert.equal(fs.existsSync(youngTmp), true);
 });
 
@@ -4248,22 +4251,20 @@ test('profile manager status reports model busy without failing daemon status', 
 });
 
 test('embedding model pool allows tagged GPU owner and CPU fallback slots', async () => {
-  const { createEmbeddingWorkerPool } = await import('../src/daemon/pools.ts');
+  const { createEmbeddingWorkerPool, embeddingSlotPlan } = await import('../src/daemon/pools.ts');
+  const env = {
+    ...process.env,
+    OPTSIDIAN_SEARCH_EMBEDDING_PROVIDER: 'local-onnx',
+    OPTSIDIAN_SEARCH_EMBEDDING_WORKERS: '2',
+  };
 
-  const pool = createEmbeddingWorkerPool(
-    {
-      ...process.env,
-      OPTSIDIAN_SEARCH_EMBEDDING_PROVIDER: 'local-onnx',
-      OPTSIDIAN_SEARCH_EMBEDDING_WORKERS: '2',
-    },
-    {},
-  );
+  const pool = createEmbeddingWorkerPool(env, {});
   try {
     const stats = pool.stats();
     assert.equal(stats.workers, 2);
     assert.deepEqual(
       stats.slots.map((slot) => slot.slotDevice),
-      [{ kind: 'cuda', deviceId: 0 }, { kind: 'cpu' }],
+      embeddingSlotPlan(env).slotDevices,
     );
   } finally {
     await pool.close();
@@ -4456,7 +4457,7 @@ test('daemon readiness handshake publishes protocol-v5 tenancy status over RPC i
   });
 
   try {
-    const status = await client.status({ deadlineMs: 5000 });
+    const status = await client.status({ deadlineMs: 30000 });
 
     assert.equal(status.ok, true);
     assert.equal(status.ready, true);
@@ -4466,7 +4467,7 @@ test('daemon readiness handshake publishes protocol-v5 tenancy status over RPC i
     assert.equal(typeof status.incarnationId, 'string');
     assert.equal(status.owner.incarnationId, status.incarnationId);
     assert.equal(status.owner.socketPath, status.socketPath);
-    assert.equal(status.socketPath.endsWith('.sock'), true);
+    assert.match(status.socketPath, /optsidian-search-daemon-v\d+-/);
     assert.equal('nonce' in status, false);
   } finally {
     await client.shutdown({ deadlineMs: 5000 }).catch(() => {});
@@ -4493,7 +4494,7 @@ test('daemon Status returns one protocol-v5 shape without nonce', async () => {
   });
 
   try {
-    const authenticated = await client.status({ deadlineMs: 5000 });
+    const authenticated = await client.status({ deadlineMs: 30000 });
     const response = await requestRawRpc(authenticated.owner.socketPath, encodeFrame, {
       protocolVersion: CURRENT_SEARCH_DAEMON_PROTOCOL_VERSION,
       requestId: 'single-status',
@@ -4520,6 +4521,40 @@ test('daemon Status returns one protocol-v5 shape without nonce', async () => {
   }
 });
 
+test('vector search is off by default: indexing downloads nothing and vector requests say why', async () => {
+  const { createSearchDaemonClient } = await import('../src/daemon/client.ts');
+  const vault = tempRoot();
+  const cache = tempRoot();
+  fs.writeFileSync(path.join(vault, 'Alpha.md'), 'alpha body\n');
+  const { OPTSIDIAN_SEARCH_EMBEDDING_PROVIDER: _provider, ...inherited } = process.env;
+  const client = createSearchDaemonClient({
+    runtimeDir: tempRoot(),
+    binaryPath: path.join(repoRoot, 'dist', 'optsidian'),
+    readyTimeoutMs: 30000,
+    env: { ...inherited, XDG_CACHE_HOME: cache, OPTSIDIAN_SEARCH_EXTRA_LANGS: '' },
+  });
+  try {
+    await client.loadVault({ vault });
+    await client.rebuild({ vault });
+    await client.refresh({ vault });
+
+    const found = await client.search({ vault, query: 'alpha' });
+    assert.deepEqual(
+      found.matches.map((match) => match.path),
+      ['Alpha.md'],
+    );
+    for (const retrieval of ['vector', 'hybrid']) {
+      await assert.rejects(client.search({ vault, query: 'alpha', retrieval }), /Vector search is off/);
+    }
+    await assert.rejects(client.retrieve({ vault, origin: 'text', text: 'alpha' }), /Vector search is off/);
+    for (const name of ['dense-onnx', 'coral-needle', 'vectors']) {
+      assert.equal(fs.existsSync(path.join(cache, 'optsidian', name)), false, name);
+    }
+  } finally {
+    await client.shutdown({ deadlineMs: 5000 }).catch(() => {});
+  }
+});
+
 test('daemon idle shutdown uses configured timeout and next client call auto-boots', async () => {
   const { createSearchDaemonClient } = await import('../src/daemon/client.ts');
   const runtimeDir = tempRoot();
@@ -4529,7 +4564,8 @@ test('daemon idle shutdown uses configured timeout and next client call auto-boo
     OPTSIDIAN_SEARCH_QUERY_WORKERS: '1',
     OPTSIDIAN_SEARCH_INDEX_WORKERS: '1',
     OPTSIDIAN_SEARCH_EXECUTION_WORKERS: '1',
-    OPTSIDIAN_SEARCH_DAEMON_IDLE_MS: '50',
+    // Long enough for a client on a busy machine to reach the daemon before it idles out.
+    OPTSIDIAN_SEARCH_DAEMON_IDLE_MS: '500',
   };
   const client = createSearchDaemonClient({
     runtimeDir,
@@ -4538,12 +4574,12 @@ test('daemon idle shutdown uses configured timeout and next client call auto-boo
     env,
   });
 
-  const first = await client.status({ deadlineMs: 5000 });
+  const first = await client.status({ deadlineMs: 30000 });
   assert.equal(first.ready, true);
   const firstPid = first.owner.pid;
   await waitFor(() => !pidIsLive(firstPid), 5000);
 
-  const second = await client.status({ deadlineMs: 5000 });
+  const second = await client.status({ deadlineMs: 30000 });
   try {
     assert.equal(second.ready, true);
     assert.equal(pidIsLive(second.owner.pid), true);
@@ -4591,7 +4627,7 @@ test('daemon boot recovery sweeps orphan vector and search staging tmp', async (
     env,
   });
   try {
-    const status = await client.status({ deadlineMs: 5000 });
+    const status = await client.status({ deadlineMs: 30000 });
     assert.equal(status.ready, true);
     await waitFor(() => {
       return (

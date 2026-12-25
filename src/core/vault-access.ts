@@ -4,6 +4,7 @@ import { UsageError } from '../errors.js';
 import { optsidianCacheRoot } from './cache-root.js';
 import { isPrivatePathError, writePrivateFileAtomicSync } from './private-path.js';
 import type { SearchIndexWarmAccessStatus } from './types.js';
+import { canonicalPath } from '../canonical-path.js';
 
 type VaultAccessEntry = {
   realpath: string;
@@ -33,7 +34,7 @@ export function recordVaultAccess(vaultRoot: string, options: VaultAccessOptions
     const env = options.env ?? process.env;
     const nowMs = options.nowMs ?? Date.now();
     const maxAgeMs = vaultAccessMaxAgeMs(env);
-    const realpath = fs.realpathSync(vaultRoot);
+    const realpath = canonicalPath(vaultRoot);
     const statePath = vaultAccessPath(env);
     const existing = readVaultAccessFile(statePath);
     const entries = new Map<string, VaultAccessEntry>();
@@ -80,7 +81,7 @@ export function vaultAccessStatus(vaultRoot: string, options: VaultAccessOptions
   const maxAgeDays = vaultAccessMaxAgeDays(env);
   const maxAgeMs = maxAgeDaysToMs(maxAgeDays);
   const statePath = vaultAccessPath(env);
-  const realpath = fs.realpathSync(vaultRoot);
+  const realpath = canonicalPath(vaultRoot);
   const state = readVaultAccessFile(statePath);
   const entry = state?.vaults.find((candidate) => candidate.realpath === realpath);
   if (!entry) {

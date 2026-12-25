@@ -10,8 +10,8 @@ import {
 import { candidateExecutionProviders, LocalOnnxProvider } from '../src/core/search/dense/local-onnx.ts';
 import { embeddingSlotPlan } from '../src/daemon/pools.ts';
 
-test('embedding slot plan gives the GPU slot the platform accelerator (CUDA on Linux, CoreML on macOS)', () => {
-  const env = {};
+test('embedding slot plan gives the GPU slot the platform accelerator (CUDA on Linux, CoreML on macOS, DirectML on Windows)', () => {
+  const env = { OPTSIDIAN_SEARCH_EMBEDDING_PROVIDER: 'local-onnx' };
 
   const linux = embeddingSlotPlan(env, 'linux');
   assert.equal(linux.gpuSlotIndex, 0);
@@ -19,7 +19,7 @@ test('embedding slot plan gives the GPU slot the platform accelerator (CUDA on L
   assert.deepEqual(linux.slotDevices[0], { kind: 'cuda', deviceId: 0 });
   assert.deepEqual(linux.slotDevices[1], { kind: 'cpu' });
 
-  const linuxWithDeviceId = embeddingSlotPlan({ OPTSIDIAN_SEARCH_CUDA_DEVICE_ID: '3' }, 'linux');
+  const linuxWithDeviceId = embeddingSlotPlan({ ...env, OPTSIDIAN_SEARCH_CUDA_DEVICE_ID: '3' }, 'linux');
   assert.deepEqual(linuxWithDeviceId.slotDevices[0], { kind: 'cuda', deviceId: 3 });
 
   const darwin = embeddingSlotPlan(env, 'darwin');
@@ -28,10 +28,14 @@ test('embedding slot plan gives the GPU slot the platform accelerator (CUDA on L
   assert.deepEqual(darwin.slotDevices[0], { kind: 'coreml' });
   assert.deepEqual(darwin.slotDevices[1], { kind: 'cpu' });
 
+  assert.deepEqual(embeddingSlotPlan(env, 'win32').slotDevices, [{ kind: 'dml' }, { kind: 'cpu' }]);
+  assert.deepEqual(candidateExecutionProviders('auto', 'win32'), ['dml', 'cpu']);
+
   // A non-local-onnx provider has no GPU accelerator slot at all.
   const remote = embeddingSlotPlan({ OPTSIDIAN_SEARCH_EMBEDDING_PROVIDER: 'openai' }, 'darwin');
   assert.equal(remote.gpuSlotIndex, undefined);
   assert.deepEqual(remote.slotDevices, [{ kind: 'cpu' }]);
+  assert.equal(embeddingSlotPlan({}, 'linux').gpuSlotIndex, undefined, 'vector search is off by default');
 });
 
 test('ONNX execution policy is one resolved daemon value and propagates to OpenMP env', () => {

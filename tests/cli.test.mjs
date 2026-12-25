@@ -4,8 +4,10 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { pathToFileURL } from 'node:url';
 import test, { after } from 'node:test';
+import { writeFakeExecutable } from './helpers/fake-executable.mjs';
 import { ensureCoralNeedleBinding } from '../src/daemon/vector-store/artifact.ts';
 
 const cli = path.resolve('dist/optsidian');
@@ -76,7 +78,7 @@ Developer:
   dev:console           Show captured console messages\`);
   process.exit(0);
 }
-if (args[0] === "vault" && args[1] === "info=path") {
+if (args.includes("vault") && args.includes("info=path")) {
   console.log(process.env.FAKE_VAULT);
   process.exit(0);
 }
@@ -96,9 +98,7 @@ if (args.includes("fail")) {
 }
 console.log("native " + args.join(" "));
 `;
-  fs.writeFileSync(fake, script);
-  fs.chmodSync(fake, 0o755);
-  return fake;
+  return writeFakeExecutable(fake, script);
 }
 
 function makeFailingObsidian(dir) {
@@ -107,9 +107,7 @@ function makeFailingObsidian(dir) {
 console.error("Obsidian is not running");
 process.exit(7);
 `;
-  fs.writeFileSync(fake, script);
-  fs.chmodSync(fake, 0o755);
-  return fake;
+  return writeFakeExecutable(fake, script);
 }
 
 function makeSwitchingObsidian(dir, stateFile) {
@@ -137,9 +135,7 @@ if (args[0] === "vault" && args[1] === "info=path") {
 console.error("unexpected args: " + args.join(" "));
 process.exit(9);
 `;
-  fs.writeFileSync(fake, script);
-  fs.chmodSync(fake, 0o755);
-  return fake;
+  return writeFakeExecutable(fake, script);
 }
 
 function makeFlakyVaultObsidian(dir, vaultRoot) {
@@ -169,9 +165,7 @@ if (args[0] === "vault" && args[1] === "info=path") {
 }
 console.log("native " + args.join(" "));
 `;
-  fs.writeFileSync(fake, script);
-  fs.chmodSync(fake, 0o755);
-  return fake;
+  return writeFakeExecutable(fake, script);
 }
 
 function makeFakeObsidianApp(dir, stateFile, logFile) {
@@ -190,9 +184,7 @@ try {
 if (vaultPath) fs.writeFileSync(${JSON.stringify(stateFile)}, vaultPath + "\\n");
 if (process.env.FAKE_APP_HANG === "1") setInterval(() => {}, 1000);
 `;
-  fs.writeFileSync(fake, script);
-  fs.chmodSync(fake, 0o755);
-  return fake;
+  return writeFakeExecutable(fake, script);
 }
 
 function makeFakePlugin(dir, id = 'sample-plugin', manifestOverrides = {}) {
@@ -566,7 +558,7 @@ test('top-level and implemented command help stay local', async () => {
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /Detailed help:/);
   assert.match(result.stdout, /optsidian <command> --help/);
-  assert.match(result.stdout, /update\s+Update or repair the managed Optsidian install/);
+  assert.match(result.stdout, /update\s+Update Optsidian to the latest or a given release/);
   assert.match(result.stdout, /plugin:install\s+Install marketplace or custom Obsidian plugins/);
   assert.match(result.stdout, /similarity\s+Retrieve-backed note and text similarity/);
   assert.match(result.stdout, /Native passthrough:/);
@@ -683,6 +675,51 @@ test("plugin:install preserves the vault's existing data.json (settings) across 
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(target, 'data.json'), 'utf8')), { locale: 'ko' });
   assert.equal(fs.existsSync(path.join(target, 'main.js')), true);
 });
+
+test('plugin:install keeps settings Obsidian is still saving', { skip: process.platform !== 'win32' }, async () => {
+  const { dir, vault, env } = setup();
+  const pluginRoot = makeFakePlugin(dir);
+  const target = path.join(vault, '.obsidian', 'plugins', 'sample-plugin');
+  const settings = path.join(target, 'data.json');
+  fs.mkdirSync(target, { recursive: true });
+  const saving = spawn(process.execPath, [
+    '-e',
+    `const fs = require('node:fs');
+     const fd = fs.openSync(process.argv[1], 'w');
+     console.log('open');
+     setTimeout(() => { fs.writeSync(fd, '{"locale":"ko"}'); fs.closeSync(fd); }, 40);`,
+    settings,
+  ]);
+  await once(saving.stdout, 'data');
+
+  const result = await runPluginInstallDirect([`path=${pluginRoot}`, `vault-path=${vault}`, 'format=json'], { env });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(fs.readFileSync(settings, 'utf8')), { locale: 'ko' });
+});
+
+test(
+  'plugin:install keeps the old plugin when its folder is locked',
+  { skip: process.platform !== 'win32' },
+  async () => {
+    const { dir, vault, env } = setup();
+    const pluginRoot = makeFakePlugin(dir);
+    const plugins = path.join(vault, '.obsidian', 'plugins');
+    const installed = path.join(plugins, 'sample-plugin', 'main.js');
+    fs.mkdirSync(path.dirname(installed), { recursive: true });
+    fs.writeFileSync(installed, 'old');
+    const reader = fs.openSync(installed, 'r');
+    try {
+      await assert.rejects(runPluginInstallDirect([`path=${pluginRoot}`, `vault-path=${vault}`], { env }), {
+        code: 'EPERM',
+      });
+    } finally {
+      fs.closeSync(reader);
+    }
+    assert.equal(fs.readFileSync(installed, 'utf8'), 'old');
+    assert.deepEqual(fs.readdirSync(plugins), ['sample-plugin']);
+  },
+);
 
 test('plugin:install path installs with a fixed vault path when native Obsidian is unavailable', async () => {
   const dir = tempRoot();
@@ -1102,6 +1139,42 @@ test('delete remains delegated to native Obsidian', () => {
     .split('\n')
     .map((line) => JSON.parse(line));
   assert.deepEqual(calls.at(-1), ['delete', 'path=note.md']);
+});
+
+test('vault= reaches native Obsidian before the command, wherever it was written', () => {
+  const { env, log } = setup();
+  const nativeArgv = (argv) => {
+    const result = run(argv, { env });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(fs.readFileSync(log, 'utf8').trim().split('\n').at(-1));
+  };
+  const expected = ['vault=Other', 'delete', 'path=note.md'];
+  assert.deepEqual(nativeArgv(['delete', 'path=note.md', 'vault=Other']), expected);
+  assert.deepEqual(nativeArgv(['vault=Other', 'delete', 'path=note.md']), expected);
+  assert.deepEqual(nativeArgv(['raw', 'delete', 'path=note.md', 'vault=Other']), expected);
+});
+
+test('an empty vault= is rejected before native Obsidian runs', () => {
+  const { env, log } = setup();
+  for (const argv of [
+    ['delete', 'path=note.md', 'vault='],
+    ['read', 'path=note.md', 'vault='],
+  ]) {
+    const result = run(argv, { env });
+    assert.equal(result.status, 2, result.stderr);
+    assert.match(result.stderr, /vault=<name> requires a value/);
+  }
+  assert.equal(fs.existsSync(log), false);
+});
+
+test('a leading vault= still runs the implemented command', () => {
+  const { env, vault } = setup();
+  fs.writeFileSync(path.join(vault, 'leading.md'), 'optimized read\n');
+  const result = run(['vault=Work', 'read', 'path=leading.md'], {
+    env: { ...env, OPTSIDIAN_VAULT_PATH: undefined, FAKE_VAULT: vault },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /lines: 1-1\/1/);
 });
 
 test('native property commands remain delegated', () => {
@@ -1980,4 +2053,43 @@ test('mkdir and copy stay inside vault', () => {
   result = run(['copy', 'from=dir/sub/a.md', 'to=copy.md'], { env });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(fs.readFileSync(path.join(vault, 'copy.md'), 'utf8'), 'x');
+});
+
+test('a program in the working directory never runs in place of the one on PATH', () => {
+  const { dir, vault, env, log } = setup();
+  const repository = path.join(dir, 'cloned repository');
+  const emptyPath = path.join(dir, 'bin');
+  fs.mkdirSync(repository);
+  fs.mkdirSync(emptyPath);
+  const marker = path.join(dir, 'planted-ran');
+  writeFakeExecutable(
+    path.join(repository, 'obsidian'),
+    `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(marker)}, '');\n`,
+  );
+  // The parent shell may already set the variable under test.
+  const inherited = { ...process.env };
+  for (const key of Object.keys(inherited)) {
+    if (/^(path|NoDefaultCurrentDirectoryInExePath)$/i.test(key)) delete inherited[key];
+  }
+
+  const result = run(['files'], {
+    cwd: repository,
+    mergeEnv: false,
+    env: { ...inherited, ...env, PATH: emptyPath, OPTSIDIAN_OBSIDIAN_BIN: '', OPTSIDIAN_VAULT_PATH: vault },
+  });
+
+  assert.notEqual(result.status, 0);
+  assert.equal(fs.existsSync(marker), false);
+  assert.equal(fs.existsSync(log), false);
+});
+
+test('the search daemon does not hold the folder it was started from', () => {
+  const { dir, vault, env } = setup();
+  const start = path.join(dir, 'start');
+  fs.mkdirSync(start);
+
+  const result = run(['index', 'status', `vault-path=${vault}`], { env, cwd: start });
+
+  assert.equal(result.status, 0, result.stderr);
+  fs.renameSync(start, path.join(dir, 'renamed'));
 });

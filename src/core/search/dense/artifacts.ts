@@ -6,6 +6,7 @@ import { installArtifact } from '../../lifecycle/artifact-install.js';
 import { ensurePrivateDirSync, writePrivateFileSync } from '../../private-path.js';
 import { downloadFileStreaming } from '../../../net/github.js';
 import { RuntimeError } from '../../../errors.js';
+import { replaceByRenameSync } from '../../../replace-by-rename.js';
 
 export type LocalOnnxModelKey = 'bge-m3' | 'multilingual-e5-small';
 export type LocalOnnxModelAlias = LocalOnnxModelKey | 'e5-small' | 'BAAI/bge-m3' | 'intfloat/multilingual-e5-small';
@@ -477,7 +478,7 @@ async function verifyStagedLocalOnnxModel(descriptor: LocalOnnxModelDescriptor, 
 function replaceArtifactDir(stagingDir: string, artifactDir: string): void {
   ensurePrivateDirSync(path.dirname(artifactDir), 'Optsidian local ONNX artifact directory');
   fs.rmSync(artifactDir, { recursive: true, force: true });
-  fs.renameSync(stagingDir, artifactDir);
+  replaceByRenameSync(stagingDir, artifactDir);
 }
 
 function createManifest(descriptor: LocalOnnxModelDescriptor): LocalOnnxArtifactManifest {

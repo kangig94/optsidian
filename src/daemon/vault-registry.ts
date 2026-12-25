@@ -1,6 +1,5 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import type { SearchIndexProgress, VaultState } from './protocol.js';
+import { canonicalPathOrResolved } from '../canonical-path.js';
 
 export type VaultRecord = {
   vault: string;
@@ -15,7 +14,7 @@ export class VaultRegistry {
   private readonly vaults = new Map<string, VaultRecord>();
 
   get(vault: string): VaultRecord {
-    const key = canonicalVault(vault);
+    const key = canonicalPathOrResolved(vault);
     const current = this.vaults.get(key);
     if (current) return current;
     const record: VaultRecord = { vault: key, state: 'unloaded' };
@@ -40,14 +39,5 @@ export class VaultRegistry {
     }
     this.vaults.set(current.vault, next);
     return next;
-  }
-}
-
-function canonicalVault(vault: string): string {
-  const resolved = path.resolve(vault);
-  try {
-    return fs.realpathSync(resolved);
-  } catch {
-    return resolved;
   }
 }

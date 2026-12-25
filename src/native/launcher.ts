@@ -1,6 +1,7 @@
 import { spawnSync, type SpawnSyncOptionsWithStringEncoding, type SpawnSyncReturns } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { UsageError } from '../errors.js';
 
 const GUI_ENV_KEYS = [
   'DISPLAY',
@@ -53,7 +54,7 @@ export function mergeObsidianLaunchEnv(baseEnv: NodeJS.ProcessEnv, recoveredEnv:
     }
   }
   if (!merged.DBUS_SESSION_BUS_ADDRESS && merged.XDG_RUNTIME_DIR) {
-    merged.DBUS_SESSION_BUS_ADDRESS = `unix:path=${path.join(merged.XDG_RUNTIME_DIR, 'bus')}`;
+    merged.DBUS_SESSION_BUS_ADDRESS = `unix:path=${path.posix.join(merged.XDG_RUNTIME_DIR, 'bus')}`;
   }
   return merged;
 }
@@ -96,7 +97,10 @@ export function findObsidianAppLaunch(
 
   if (platform === 'darwin') {
     const home = env.HOME;
-    const candidates = [...(home ? [path.join(home, 'Applications/Obsidian.app')] : []), '/Applications/Obsidian.app'];
+    const candidates = [
+      ...(home ? [path.posix.join(home, 'Applications/Obsidian.app')] : []),
+      '/Applications/Obsidian.app',
+    ];
     for (const bundle of candidates) {
       if (exists(bundle)) {
         return { kind: 'darwin-bundle', appBundle: bundle };
@@ -146,13 +150,21 @@ function spawnObsidian(
   args: string[],
   options: RunObsidianOptions & { env: NodeJS.ProcessEnv },
 ): SpawnSyncReturns<string> {
-  return spawnSync(obsidianBin(options.env), args, {
+  return spawnSync(obsidianBin(options.env), vaultFirst(args), {
     encoding: 'utf8',
     input: options.input,
-    shell: process.platform === 'win32',
     stdio: options.stdio ?? ['ignore', 'pipe', 'pipe'],
     env: options.env,
+    windowsHide: true,
   });
+}
+
+// The native CLI honours `vault=` only before the command. Anywhere else, or empty, the active vault
+// silently answers instead, so a `delete` could hit the wrong vault.
+function vaultFirst(args: string[]): string[] {
+  if (args.includes('vault=')) throw new UsageError('vault=<name> requires a value');
+  const selectsVault = (arg: string): boolean => arg.startsWith('vault=');
+  return [...args.filter(selectsVault), ...args.filter((arg) => !selectsVault(arg))];
 }
 
 function shouldRetryObsidianRun(result: SpawnSyncReturns<string>, stdio: RunObsidianOptions['stdio']): boolean {
@@ -222,7 +234,7 @@ function finalizeGuiEnvSnapshot(recovered: GuiEnvSnapshot, baseEnv: NodeJS.Proce
   if (!baseEnv.DBUS_SESSION_BUS_ADDRESS && !finalized.DBUS_SESSION_BUS_ADDRESS) {
     const runtimeDir = finalized.XDG_RUNTIME_DIR ? finalized.XDG_RUNTIME_DIR : baseEnv.XDG_RUNTIME_DIR;
     if (runtimeDir) {
-      finalized.DBUS_SESSION_BUS_ADDRESS = `unix:path=${path.join(runtimeDir, 'bus')}`;
+      finalized.DBUS_SESSION_BUS_ADDRESS = `unix:path=${path.posix.join(runtimeDir, 'bus')}`;
     }
   }
   return finalized;

@@ -4,7 +4,7 @@ import { isMap, isNode, isSeq, parseDocument } from 'yaml';
 import type { Document } from 'yaml';
 import { UsageError } from '../errors.js';
 import { resolveVaultPath } from './path.js';
-import { simpleDiff } from './text.js';
+import { readUtf8Exact, simpleDiff } from './text.js';
 import { atomicWriteFile } from './write-file.js';
 import type {
   FrontmatterMutationParams,
@@ -29,7 +29,7 @@ type ParsedFrontmatter = {
 
 export function readFrontmatter(vaultRoot: string, params: FrontmatterReadParams): FrontmatterReadResult {
   const target = resolveMarkdownFile(vaultRoot, params.path);
-  const text = readUtf8PreserveBom(target.abs, target.rel);
+  const text = readUtf8Exact(target.abs, target.rel);
   const slice = splitFrontmatter(text);
   const doc = parseFrontmatterDocument(slice.yaml);
   return {
@@ -104,7 +104,7 @@ function mutateFrontmatter(
 ): MutationResult {
   validateFrontmatterKey(params.key);
   const target = resolveMarkdownFile(vaultRoot, params.path);
-  const before = readUtf8PreserveBom(target.abs, target.rel);
+  const before = readUtf8Exact(target.abs, target.rel);
   const parsed = parseFrontmatter(before);
   const changed = mutator(parsed.doc);
   if (!changed) {
@@ -127,7 +127,7 @@ function mutateFrontmatter(
     };
   }
   if (!params.dryRun) {
-    atomicWriteFile(target.abs, after);
+    atomicWriteFile(target.abs, after, before);
   }
   return {
     ok: true,
@@ -283,12 +283,4 @@ function valuesEqual(a: FrontmatterValue, b: FrontmatterValue): boolean {
     return aKeys.every((key) => valuesEqual(a[key], b[key]));
   }
   return false;
-}
-
-function readUtf8PreserveBom(abs: string, label: string): string {
-  try {
-    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(fs.readFileSync(abs));
-  } catch {
-    throw new Error(`${label} is not valid UTF-8`);
-  }
 }

@@ -4,11 +4,15 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { getValue, hasFlag, type ParsedArgs } from '../args.js';
 import { delegateToObsidian } from '../delegate.js';
+import { replaceByRenameSync } from '../../replace-by-rename.js';
+import { atomicWriteFile } from '../../core/write-file.js';
 import { parseFormat, type OutputFormat } from '../render.js';
 import { hasVaultPathArg, resolveVaultRoot } from '../vault.js';
 import { captureObsidian, resolveObsidianVaultRoot } from '../../native/obsidian.js';
 import { RuntimeError, UsageError } from '../../errors.js';
 import { fetchReleasePlugin, parseGithubRepo } from './plugin-release.js';
+import { canonicalPath, canonicalPathOrResolved } from '../../canonical-path.js';
+import { isInsideDirectory } from '../../core/path.js';
 
 type PluginManifest = {
   id: string;
@@ -255,7 +259,7 @@ function resolveSourceSubdir(root: string, dir: string): string {
     throw new UsageError('dir=<subdir> must be relative');
   }
   const resolved = path.resolve(root, dir);
-  if (!isPathInside(path.resolve(root), resolved)) {
+  if (!isInsideDirectory(root, resolved)) {
     throw new UsageError('dir=<subdir> must stay inside the cloned repository');
   }
   return resolveExistingDirectory(resolved, 'Plugin subdirectory');
@@ -304,7 +308,7 @@ function resolveExistingDirectory(input: string, label: string): string {
   if (!fs.statSync(resolved).isDirectory()) {
     throw new RuntimeError(`${label} is not a directory: ${input}`);
   }
-  return fs.realpathSync(resolved);
+  return canonicalPath(resolved);
 }
 
 function ensureObsidianDir(vaultPath: string): string {
@@ -337,27 +341,27 @@ function installPluginRuntime(sourceRoot: string, targetRoot: string): void {
         fs.copyFileSync(file, path.join(tempTarget, name));
       }
     }
-    // data.json is the plugin's saved settings in the vault, not shipped by the
-    // source — preserve the existing one across reinstall.
     if (hadTarget) {
-      const existingData = path.join(targetRoot, 'data.json');
+      replaceByRenameSync(targetRoot, backupTarget);
+      movedExisting = true;
+      // data.json is the plugin's saved settings in the vault, not shipped by the source — preserve
+      // it across reinstall. Copied only once Obsidian can no longer be writing it in place.
+      const existingData = path.join(backupTarget, 'data.json');
       if (fs.existsSync(existingData) && fs.statSync(existingData).isFile()) {
         fs.copyFileSync(existingData, path.join(tempTarget, 'data.json'));
       }
     }
-    if (hadTarget) {
-      fs.renameSync(targetRoot, backupTarget);
-      movedExisting = true;
-    }
-    fs.renameSync(tempTarget, targetRoot);
-    fs.rmSync(backupTarget, { recursive: true, force: true });
+    replaceByRenameSync(tempTarget, targetRoot);
   } catch (error) {
+    // Restore first: a locked temp file must not keep the old install from coming back.
+    if (movedExisting) replaceByRenameSync(backupTarget, targetRoot);
     fs.rmSync(tempTarget, { recursive: true, force: true });
-    if (movedExisting) {
-      fs.rmSync(targetRoot, { recursive: true, force: true });
-      fs.renameSync(backupTarget, targetRoot);
-    }
     throw error;
+  }
+  try {
+    fs.rmSync(backupTarget, { recursive: true, force: true });
+  } catch {
+    // The new install is in place; a locked backup is no reason to fail or roll it back.
   }
 }
 
@@ -376,7 +380,7 @@ function prepareEnable(obsidianDir: string, pluginId: string, requested: boolean
 
 function commitEnable(plan: EnablePlan): void {
   if (plan.file && plan.next) {
-    fs.writeFileSync(plan.file, `${JSON.stringify(plan.next, null, 2)}\n`);
+    atomicWriteFile(plan.file, `${JSON.stringify(plan.next, null, 2)}\n`);
   }
 }
 
@@ -508,20 +512,9 @@ function shortCommit(commit: string): string {
 }
 
 function pathsOverlap(a: string, b: string): boolean {
-  const left = existingOrResolvedPath(a);
-  const right = existingOrResolvedPath(b);
-  return isPathInside(left, right) || isPathInside(right, left);
+  return isInsideDirectory(a, b) || isInsideDirectory(b, a);
 }
 
 function sameExistingPath(a: string, b: string): boolean {
-  return existingOrResolvedPath(a) === existingOrResolvedPath(b);
-}
-
-function existingOrResolvedPath(input: string): string {
-  return fs.existsSync(input) ? fs.realpathSync(input) : path.resolve(input);
-}
-
-function isPathInside(parent: string, child: string): boolean {
-  const relative = path.relative(parent, child);
-  return relative === '' || (relative.length > 0 && !relative.startsWith('..') && !path.isAbsolute(relative));
+  return canonicalPathOrResolved(a) === canonicalPathOrResolved(b);
 }

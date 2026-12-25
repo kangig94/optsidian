@@ -119,7 +119,8 @@ export class VectorGenerationPool {
       throw new Error(
         `vector generation ${generationId} already exists with conflicting manifest content: ${existing.reason}`,
       );
-    const stagingToken = `${generationId}.${process.pid}.${this.now()}.${Math.random().toString(16).slice(2)}`;
+    // Short, because DuckDB cannot open a path beyond the 260 characters Windows allows it.
+    const stagingToken = crypto.randomBytes(8).toString('hex');
     const stagingDir = vectorStagingDir(input.paths, stagingToken);
     const stagingDbPath = vectorStagingDbPath(input.paths, stagingToken);
     const progressTotal = input.chunks.length + 2;
@@ -137,24 +138,29 @@ export class VectorGenerationPool {
       dbPath: stagingDbPath,
     });
     try {
-      await instance.initStore(stagingDbPath);
-      await instance.setActiveSpec(input.spec);
-      if (input.chunks.length > 0) await instance.upsertChunks(input.chunks);
-      input.progress?.({
-        phase: 'vector-indexing',
-        total: progressTotal,
-        completed: input.chunks.length,
-        current: generationId,
-        message: `${input.chunks.length} chunks`,
-      });
-      await instance.buildIndex(input.engineName ?? 'auto');
-      input.progress?.({
-        phase: 'vector-indexing',
-        total: progressTotal,
-        completed: input.chunks.length + 1,
-        current: generationId,
-        message: 'built',
-      });
+      try {
+        await instance.initStore(stagingDbPath);
+        await instance.setActiveSpec(input.spec);
+        if (input.chunks.length > 0) await instance.upsertChunks(input.chunks);
+        input.progress?.({
+          phase: 'vector-indexing',
+          total: progressTotal,
+          completed: input.chunks.length,
+          current: generationId,
+          message: `${input.chunks.length} chunks`,
+        });
+        await instance.buildIndex(input.engineName ?? 'auto');
+        input.progress?.({
+          phase: 'vector-indexing',
+          total: progressTotal,
+          completed: input.chunks.length + 1,
+          current: generationId,
+          message: 'built',
+        });
+      } finally {
+        // Closed before publishing: Windows cannot rename a directory whose database is still open.
+        await Promise.resolve(instance.close()).catch(() => undefined);
+      }
       ensurePrivateDirSync(input.paths.generationsDir, 'Optsidian vector generations directory');
       const metadata: VectorGenerationMetadata = {
         schemaVersion: 1,
@@ -181,7 +187,6 @@ export class VectorGenerationPool {
       });
       return { metadata, dbPath: metadata.dbPath };
     } finally {
-      await Promise.resolve(instance.close()).catch(() => undefined);
       if (fs.existsSync(stagingDir)) fs.rmSync(stagingDir, { recursive: true, force: true });
     }
   }

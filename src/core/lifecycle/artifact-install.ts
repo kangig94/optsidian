@@ -9,6 +9,7 @@ import {
   type ProcessStartIdentityProvider,
   type ProcessToken,
 } from './process-token.js';
+import { replaceByRenameSync } from '../../replace-by-rename.js';
 
 export type ArtifactVerifyDepth = 'metadata' | 'digest' | (string & {});
 
@@ -157,7 +158,7 @@ async function defaultActivate<TDepth extends ArtifactVerifyDepth>(
 ): Promise<void> {
   ensurePrivateDirSync(path.dirname(artifactDir), 'Artifact parent directory');
   if (fs.existsSync(artifactDir)) return;
-  fs.renameSync(stagingDir, artifactDir);
+  replaceByRenameSync(stagingDir, artifactDir);
   fsyncDirSync(path.dirname(artifactDir));
 }
 

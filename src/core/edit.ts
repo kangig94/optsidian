@@ -1,8 +1,7 @@
-import fs from 'node:fs';
 import { UsageError } from '../errors.js';
 import { assertVaultFileWithinByteLimit } from './file-size.js';
 import { resolveVaultPath } from './path.js';
-import { joinText, simpleDiff, splitText } from './text.js';
+import { joinText, readUtf8Exact, simpleDiff, splitText, toLf, usesCrlf } from './text.js';
 import { atomicWriteFile } from './write-file.js';
 import type { EditParams, MutationResult } from './types.js';
 import { collectRegexMatches, compileUserRegex, ensureUserRegexRuntime } from './user-regex.js';
@@ -27,13 +26,13 @@ function editVaultFileValidated(
 ): MutationResult {
   const target = resolveVaultPath(vaultRoot, params.path, { mustExist: true });
   assertVaultFileWithinByteLimit(target.abs, target.rel);
-  const before = fs.readFileSync(target.abs, 'utf8');
+  const before = readUtf8Exact(target.abs, target.rel);
   const after = applyEdit(before, params, env);
   if (before === after) {
     throw new UsageError('Edit produced no changes');
   }
   if (!params.dryRun) {
-    atomicWriteFile(target.abs, after);
+    atomicWriteFile(target.abs, after, before);
   }
   return {
     ok: true,
@@ -52,6 +51,16 @@ function validateEditParams(params: EditParams): void {
 }
 
 function applyEdit(before: string, params: EditParams, env: NodeJS.ProcessEnv): string {
+  // Callers think in LF, so a CRLF note is edited as LF and saved as CRLF again.
+  if (usesCrlf(before)) {
+    const { selector } = params;
+    const lfParams = {
+      ...params,
+      selector: selector.kind === 'replace' ? { ...selector, value: toLf(selector.value) } : selector,
+      replacement: toLf(params.replacement),
+    };
+    return applyEdit(toLf(before), lfParams, env).replaceAll('\n', '\r\n');
+  }
   switch (params.selector.kind) {
     case 'replace': {
       const needle = params.selector.value;

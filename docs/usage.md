@@ -41,7 +41,7 @@ optsidian raw read path=README.md
 
 Command routing in V1:
 
-- CLI-only: `read`, `search`, `grep`, `index`, `config`, `copy`, `mkdir`, `open-gui`, `update`, `frontmatter`, `plugin:install`
+- CLI-only: `read`, `search`, `similarity`, `grep`, `index`, `config`, `copy`, `mkdir`, `open-gui`, `update`, `frontmatter`, `plugin:install`
 - MCP tools: `command_map`, `command_run`, `write`, `edit`, `apply_patch`
 
 Marketplace plugin installs stay native:
@@ -61,7 +61,7 @@ optsidian plugin:install path=../my-plugin/dist/obsidian-plugin vault-path=/path
 
 ## Vault Selection
 
-`vault=<name>` is forwarded during native vault resolution.
+`vault=<name>` selects a vault for any command, implemented or native, before or after the command name. An unknown or empty name never falls back to the active vault.
 
 ```bash
 optsidian read vault=Work path=README.md head=20
@@ -78,7 +78,7 @@ OPTSIDIAN_VAULT_PATH=/path/to/vault optsidian search TODO
 
 Do not combine `vault=<name>` and `vault-path=<path>` in the same command. Native passthrough commands reject explicit `vault-path=<path>` and still require the Obsidian GUI/native CLI context.
 
-Native passthrough commands use the vault from the active Obsidian window. When multiple vault windows are open, changing window focus changes the native active vault. Use `open-gui vault-path=<path>` before native/plugin commands when you need to force a specific vault.
+Without `vault=<name>`, native passthrough commands use the vault from the active Obsidian window. When multiple vault windows are open, changing window focus changes the native active vault. Use `open-gui vault-path=<path>` before native/plugin commands when you need to force a specific vault.
 
 Optimized commands resolve paths relative to the selected vault root.
 
@@ -101,26 +101,33 @@ optsidian open-gui vault-path=/path/to/vault
 optsidian open-gui no-wait
 ```
 
-By default, `open-gui` waits up to 10 seconds for native vault resolution before returning. When `vault-path=<path>` is provided, readiness requires that path to become the active native vault. Opening or focusing a vault this way can change the active vault seen by later native commands. Use `no-wait` only when you want fire-and-forget launch behavior and will not immediately run native/plugin commands. If your system has no `obsidian://` URI opener, set `OPTSIDIAN_OBSIDIAN_APP_BIN=/path/to/obsidian`.
+By default, `open-gui` waits up to 30 seconds for native vault resolution before returning. When `vault-path=<path>` is provided, readiness requires that path to become the active native vault. Opening or focusing a vault this way can change the active vault seen by later native commands. Use `no-wait` only when you want fire-and-forget launch behavior and will not immediately run native/plugin commands. If your system has no `obsidian://` URI opener, set `OPTSIDIAN_OBSIDIAN_APP_BIN=/path/to/obsidian`.
 
 ## Install and Update
 
-Install the latest stable release:
+Install the latest release:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/kangig94/optsidian/main/scripts/install.sh | bash
+curl -fLO https://github.com/kangig94/optsidian/releases/latest/download/optsidian.tgz
+npm install -g ./optsidian.tgz
+optsidian-mcp register
 ```
 
-The installer does not invoke the native `obsidian` CLI. Native vault resolution and any Linux GUI env recovery still happen later when `optsidian` or `optsidian-mcp` actually run.
-It requires Node.js 24.15.0 or newer plus `curl`. Default install/update verification also requires GitHub CLI (`gh`) for release attestation checks. Official Optsidian release downloads do not send GitHub credentials, and HTTP responses are capped at 50MB. Set `OPTSIDIAN_RELEASE_VERIFY=checksum` only as an explicit checksum-only fallback.
+In Windows PowerShell 5.1, type `curl.exe` instead of `curl`.
 
-Check or apply managed updates:
+npm owns the installed files, the commands on `PATH`, and removal. `optsidian-mcp register` adds the server to the Claude and Codex CLIs it finds as `node <package>/dist/optsidian-mcp`; add `--vault-path <path>`, or set `OPTSIDIAN_VAULT_PATH`, to pin it to one vault. It does not invoke the native `obsidian` CLI.
+
+Update to the latest release, only check for one, or choose a version:
 
 ```bash
 optsidian update
+optsidian update check
+optsidian update version=v0.3.1
 ```
 
-Managed updates require the install manifest created by `install.sh`. The installer and updater currently support Linux and macOS.
+`update` downloads the package without GitHub credentials, verifies its attestation with `gh`, stops the search daemon, and lets npm replace the installed copy. It changes nothing if verification fails. Reconnect MCP clients afterwards; a running server keeps the old version. To repair an install, install the package again.
+
+Uninstall with `optsidian-mcp unregister`, which also stops the daemon, then `npm uninstall -g optsidian`.
 
 ## Reading
 
@@ -138,7 +145,9 @@ Only one of `lines=`, `head=`, `tail=`, and `around=` may be used at a time. `re
 
 ## Search, Similarity, and Grep
 
-`search` ranks notes. `similarity` retrieves notes by dense/link similarity. `grep` finds exact line evidence.
+`search` ranks notes. `grep` finds exact line evidence. `similarity` retrieves notes by dense/link similarity.
+
+Vector search is off by default: `similarity`, `retrieval=vector`, and `retrieval=hybrid` return an error that says so, and no model or vector engine is downloaded. `OPTSIDIAN_SEARCH_EMBEDDING_PROVIDER=local-onnx` turns it on; the README lists what it needs. Everything below about dense results applies only then.
 
 ```bash
 optsidian search "alpha rollout"
@@ -181,7 +190,7 @@ dense: state=fresh pending=0 generationAge=1240ms
 
 The search daemon stores immutable corpus and retrieval snapshots outside the vault under the OS cache directory. The lexical store lives under `$XDG_CACHE_HOME/optsidian/search/stores/<vaultStateHash>/<lexicalIdentityHash>/` or `~/.cache/optsidian/search/stores/<vaultStateHash>/<lexicalIdentityHash>/`; the edition ledger under `ledgers/<embeddingSpaceId>/publications/<editionSeq>` is the durable publication record, and the current edition is the max committed `editionSeq`. Vector generations live under `vectors/stores/<vaultStateHash>/<embeddingSetId>/generations`. Each corpus snapshot contains canonical field text, analyzer token channels, positional postings, per-field term statistics, metadata features, resolved link graph data, and line snippet data. Each retrieval snapshot binds that corpus snapshot to an embedding set, embedding space id, embedding recipe freshness id, link resolver/scoring identity, retriever plan, ranking feature version, and promoted built vector generation. Query analysis runs once per request and is cached by analyzer identity, settings hash, fields, and raw query.
 
-The daemon is resident and uses one RPC socket with a method-layer query/control capability split (protocol v4). Query methods expose `Search` for lexical search and `Retrieve` for vector, hybrid, similarity, and explain flows. CLI `search` uses `Search` by default and switches to `Retrieve` when `retrieval=vector` or `retrieval=hybrid` is requested. Control methods own `index rebuild`, `index refresh`, `index warm`, `index clear`, `index prune`, and maintenance GC; a query connection cannot invoke a mutating control method. Query release is refcount-only and does not delete cache files. Retrieve pins the active lexical corpus first, then optionally attaches a readable, embedding-space-comparable dense generation through the process vector manager; link retrieval uses the snapshot link graph; lexical scores stay stable when dense/link signals are absent. If the daemon cannot start or the lexical corpus cannot be pinned, commands fail clearly or return `status=index-not-ready` instead of falling back to in-process indexing.
+The daemon is resident and uses one RPC socket with a method-layer query/control capability split (protocol v5). Query methods expose `Search` for lexical search and `Retrieve` for vector, hybrid, similarity, and explain flows. CLI `search` uses `Search` by default and switches to `Retrieve` when `retrieval=vector` or `retrieval=hybrid` is requested. Control methods own `index rebuild`, `index refresh`, `index warm`, `index clear`, `index prune`, and maintenance GC; a query connection cannot invoke a mutating control method. Query release is refcount-only and does not delete cache files. Retrieve pins the active lexical corpus first, then optionally attaches a readable, embedding-space-comparable dense generation through the process vector manager; link retrieval uses the snapshot link graph; lexical scores stay stable when dense/link signals are absent. If the daemon cannot start or the lexical corpus cannot be pinned, commands fail clearly or return `status=index-not-ready` instead of falling back to in-process indexing.
 
 With `format=json`, similarity returns the Retrieve-derived envelope:
 
@@ -312,6 +321,8 @@ Regex replacement:
 ```bash
 optsidian edit path=note.md regex="^status: .*$" with="status: done"
 ```
+
+A note with CRLF line endings is matched as if it used LF and saved with CRLF again, so write line breaks as `\n`.
 
 Regex selectors use RE2 rather than JavaScript `RegExp`; backreferences and lookaround assertions are rejected. Replacement text is literal, so `$1` stays `$1`.
 

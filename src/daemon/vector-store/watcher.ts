@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { readVaultFileHardened, resolveVaultPath, shouldSkipDir, walkFiles, type SafePath } from '../../core/path.js';
 import { superviseBackground } from '../supervise.js';
+import { canonicalPath } from '../../canonical-path.js';
 
 export type VaultDirtyMark = {
   docId: string;
@@ -63,7 +64,7 @@ export class VaultChangeProducer implements RetrievalSaveWatcher {
   private fallbackScanActive = false;
 
   constructor(options: VaultChangeProducerOptions) {
-    this.vaultRoot = fs.realpathSync(options.vaultRoot);
+    this.vaultRoot = canonicalPath(options.vaultRoot);
     this.onDirtyMarks = options.onDirtyMarks;
     this.debounceMs = options.debounceMs ?? 250;
     this.fallbackPollMs = options.fallbackPollMs ?? 5000;
