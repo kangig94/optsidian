@@ -36,7 +36,7 @@ npm test
 npm pack --dry-run
 ```
 
-The suite runs on Linux, macOS, and Windows, and CI runs it on Ubuntu and Windows. On Windows, tests
+The suite runs on Linux, macOS, and Windows. CI runs `npm test` once per pull request, on Ubuntu. On Windows, tests
 start their fake executables through a small launcher compiled with the C# compiler that ships with
 Windows (`tests/helpers/fake-executable.mjs`). The tests also need `python3` on `PATH`.
 `npm run test:slow` includes a real `npm install -g` of the packed release into a temporary prefix.
