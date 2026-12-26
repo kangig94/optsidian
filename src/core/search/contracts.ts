@@ -234,6 +234,7 @@ export interface SnapshotView {
 }
 
 export type PinnedSnapshot = {
+  stale?: boolean;
   snapshotId: SnapshotId;
   view: SnapshotView;
   pinToken: string;

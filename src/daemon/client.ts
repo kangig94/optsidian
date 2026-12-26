@@ -82,6 +82,8 @@ type ClientRequestOptions = {
   traceId?: string;
 };
 
+type RpcTiming = ClientRequestOptions & { renewOnProgress?: boolean };
+
 type SearchClientRequest = SearchRequestPayload & ClientRequestOptions;
 type ExplainClientRequest = ExplainRequestPayload & ClientRequestOptions;
 type RetrieveClientRequest = RetrieveRequestPayload & ClientRequestOptions;
@@ -270,7 +272,7 @@ export function createSearchDaemonClient(options: SearchDaemonClientOptions = {}
     capability: 'query' | 'control',
     method: QueryDaemonMethod | ControlDaemonMethod,
     payload: QueryDaemonRequest['payload'] | ControlDaemonRequest['payload'],
-    options: ClientRequestOptions = {},
+    options: RpcTiming = {},
   ): Promise<unknown> {
     const connection = await connect(owner);
     try {
@@ -299,7 +301,14 @@ export function createSearchDaemonClient(options: SearchDaemonClientOptions = {}
     payload: QueryDaemonRequest['payload'] | ControlDaemonRequest['payload'],
     options: ClientRequestOptions = {},
   ): Promise<unknown> {
-    const deadline = now() + lifecycleDeadlineMs(capability, method, payload, options, readyTimeoutMs);
+    // The lifecycle and the RPC use the same vault-size estimate, including on retry.
+    const timing: RpcTiming = {
+      ...options,
+      deadlineMs: requestDeadlineMs(method, payload, options),
+      renewOnProgress: options.deadlineMs === undefined && (method === 'Rebuild' || method === 'Refresh'),
+    };
+    const deadline =
+      now() + (options.deadlineMs ?? lifecycleDeadlineMs(capability, method, timing.deadlineMs, readyTimeoutMs));
     let lastError: unknown;
     const send = requestOnce as (
       owner: OwnerRecord,
@@ -311,7 +320,7 @@ export function createSearchDaemonClient(options: SearchDaemonClientOptions = {}
     while (now() < deadline) {
       const owner = await ensureReady(deadline);
       try {
-        return await send(owner, capability, method, payload, options);
+        return await send(owner, capability, method, payload, timing);
       } catch (error) {
         if (!isLifecycleError(error)) throw error;
         lastError = error;
@@ -533,17 +542,18 @@ function makeRpcRequest(
   capability: 'query' | 'control',
   method: QueryDaemonMethod | ControlDaemonMethod,
   payload: QueryDaemonRequest['payload'] | ControlDaemonRequest['payload'],
-  options: ClientRequestOptions,
+  options: RpcTiming,
 ): QueryDaemonRequest | ControlDaemonRequest {
   const deadline =
     capability === 'query'
-      ? queryDeadlineFromNow(method as QueryDaemonMethod, requestDeadlineMs(method, payload, options))
-      : controlDeadlineFromNow(method as ControlDaemonMethod, requestDeadlineMs(method, payload, options));
+      ? queryDeadlineFromNow(method as QueryDaemonMethod, options.deadlineMs)
+      : controlDeadlineFromNow(method as ControlDaemonMethod, options.deadlineMs);
   return {
     protocolVersion: SEARCH_DAEMON_PROTOCOL_VERSION,
     requestId: crypto.randomUUID(),
     method,
     deadline,
+    ...(options.renewOnProgress ? { renewOnProgress: true } : {}),
     ...(options.cancellationId ? { cancellationId: options.cancellationId } : {}),
     ...(options.traceId ? { traceId: options.traceId } : {}),
     ...incarnationField(method, owner),
@@ -567,12 +577,9 @@ function requestDeadlineMs(
 function lifecycleDeadlineMs(
   capability: 'query' | 'control',
   method: QueryDaemonMethod | ControlDaemonMethod,
-  payload: QueryDaemonRequest['payload'] | ControlDaemonRequest['payload'],
-  options: ClientRequestOptions,
+  requestMs: number | undefined,
   readyTimeoutMs: number,
 ): number {
-  if (options.deadlineMs !== undefined) return options.deadlineMs;
-  const requestMs = requestDeadlineMs(method, payload, options);
   if (requestMs !== undefined) return Math.max(requestMs, readyTimeoutMs);
   const defaultMs =
     capability === 'query'

@@ -101,7 +101,11 @@ export function bm25DocumentFrequency(
   );
 }
 
+const statsLookups = new WeakMap<PositionalBm25GlobalStats, PositionalBm25StatsLookup>();
+
 export function createPositionalBm25StatsLookup(globalStats: PositionalBm25GlobalStats): PositionalBm25StatsLookup {
+  const cached = statsLookups.get(globalStats);
+  if (cached) return cached;
   const corpusByKey = new Map<string, PositionalBm25CorpusStats>();
   for (const entry of globalStats.corpusStats) {
     const key = bm25CorpusStatsKey(entry.channel, entry.fieldId);
@@ -112,11 +116,13 @@ export function createPositionalBm25StatsLookup(globalStats: PositionalBm25Globa
     const key = bm25DocumentFrequencyKey(row.channel, row.term, row.fieldId);
     if (!documentFrequencyByKey.has(key)) documentFrequencyByKey.set(key, row.documentFrequency);
   }
-  return {
+  const lookup: PositionalBm25StatsLookup = {
     corpusStats: (channel, fieldId) => corpusByKey.get(bm25CorpusStatsKey(channel, fieldId)),
     documentFrequency: (channel, term, fieldId) =>
       documentFrequencyByKey.get(bm25DocumentFrequencyKey(channel, term, fieldId)) ?? 0,
   };
+  statsLookups.set(globalStats, lookup);
+  return lookup;
 }
 
 export function createSearchFieldLengthLookup(): SearchFieldLengthLookup {

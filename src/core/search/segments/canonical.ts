@@ -461,6 +461,67 @@ export function canonicalBm25GlobalStatsHash(stats: Omit<CanonicalBm25GlobalStat
   return sha256(canonicalBm25GlobalStatsBytes(stats));
 }
 
+// The base is a verified immutable edition. Only changed partitions affect document frequencies.
+export function updateCanonicalBm25GlobalStats(
+  base: CanonicalSnapshotManifest,
+  previous: ReadonlyMap<string, readonly CanonicalBm25FieldStats[]>,
+  next: ReadonlyMap<string, readonly CanonicalBm25FieldStats[]>,
+  channelOrder: readonly string[],
+): CanonicalBm25GlobalStats {
+  const corpus = new Map<string, CanonicalBm25CorpusStats>();
+  const changes = new Map<string, Map<string, number>>();
+  function adjust(fields: readonly CanonicalBm25FieldStats[], sign: number) {
+    for (const field of fields) {
+      const key = bm25FieldKey(field.channel, field.fieldId);
+      const terms = changes.get(key) ?? new Map<string, number>();
+      for (const { term, frequency } of field.documentFrequencies)
+        terms.set(term, (terms.get(term) ?? 0) + sign * frequency);
+      changes.set(key, terms);
+    }
+  }
+  for (const [hash, fields] of previous) if (!next.has(hash)) adjust(fields, -1);
+  for (const [hash, fields] of next) {
+    if (!previous.has(hash)) adjust(fields, 1);
+    for (const { channel, fieldId, documentCount, totalFieldLength } of fields) {
+      const key = bm25FieldKey(channel, fieldId);
+      const field = corpus.get(key) ?? { channel, fieldId, documentCount: 0, totalFieldLength: 0 };
+      field.documentCount += documentCount;
+      field.totalFieldLength += totalFieldLength;
+      assertSafeUnsignedInteger(field.documentCount, 'BM25 global documentCount');
+      assertSafeUnsignedInteger(field.totalFieldLength, 'BM25 global totalFieldLength');
+      corpus.set(key, field);
+    }
+  }
+  const compare = bm25GlobalOrder(channelOrder);
+  const corpusStats = [...corpus.values()].sort((a, b) => compare(a.channel, a.fieldId, '', b.channel, b.fieldId, ''));
+  const rows: CanonicalBm25GlobalStatsRow[] = [];
+  let terms: Map<string, number> | undefined;
+  let last: CanonicalBm25GlobalStatsRow | undefined;
+  for (const row of base.bm25GlobalStatsRows) {
+    const [channel, id, term, count] = row;
+    if (!last || channel !== last[0] || id !== last[1]) {
+      terms = changes.get(bm25FieldKey(channel, id));
+      last = row;
+    }
+    const delta = terms?.get(term) ?? 0;
+    terms?.delete(term);
+    if (!delta) rows.push(row);
+    else if (count + delta !== 0) {
+      assertSafeUnsignedInteger(count + delta, 'BM25 global documentFrequency');
+      rows.push([channel, id, term, count + delta]);
+    }
+  }
+  for (const { channel, fieldId } of corpusStats) {
+    for (const [term, count] of changes.get(bm25FieldKey(channel, fieldId)) ?? []) {
+      assertSafeUnsignedInteger(count, 'BM25 global documentFrequency');
+      if (count > 0) rows.push([channel, fieldId, term, count]);
+    }
+  }
+  rows.sort((a, b) => compare(a[0], a[1], a[2], b[0], b[1], b[2]));
+  const stats = { bm25StatsSchemaId: base.bm25StatsSchemaId, corpusStats, bm25GlobalStatsRows: rows };
+  return { ...stats, bm25GlobalStatsHash: canonicalBm25GlobalStatsHash(stats) };
+}
+
 export function reduceCanonicalBm25GlobalStats(
   segmentStats: readonly (readonly CanonicalBm25FieldStats[])[],
   channelOrder: readonly string[],
@@ -651,34 +712,40 @@ function canonicalSections(segment: CanonicalSegment): Section[] {
 }
 
 function normalizePostings(postings: readonly CanonicalPosting[]): CanonicalPosting[] {
-  const merged = new Map<string, { term: string; fieldId: number; docId: number; positions: Set<number> }>();
+  const sorted: CanonicalPosting[] = [];
   for (const posting of postings) {
     const term = normalizeCanonicalString(posting.term, 'NFC');
     if (!term) continue;
     assertSafeUnsignedInteger(posting.fieldId, 'posting fieldId');
     assertSafeUnsignedInteger(posting.docId, 'posting docId');
-    const key = `${term}\u0000${posting.fieldId}\u0000${posting.docId}`;
-    const entry = merged.get(key) ?? {
+    let ordered = true;
+    let last = -1;
+    for (const position of posting.positions) {
+      assertSafeUnsignedInteger(position, 'posting position');
+      if (position <= last) ordered = false;
+      last = position;
+    }
+    if (!posting.positions.length) continue;
+    sorted.push({
       term,
       fieldId: posting.fieldId,
       docId: posting.docId,
-      positions: new Set<number>(),
-    };
-    for (const position of posting.positions) {
-      assertSafeUnsignedInteger(position, 'posting position');
-      entry.positions.add(position);
-    }
-    merged.set(key, entry);
+      positions: ordered ? posting.positions : [...new Set(posting.positions)].sort((a, b) => a - b),
+    });
   }
-  return [...merged.values()]
-    .map((entry) => ({
-      term: entry.term,
-      fieldId: entry.fieldId,
-      docId: entry.docId,
-      positions: [...entry.positions].sort((left, right) => left - right),
-    }))
-    .filter((posting) => posting.positions.length > 0)
-    .sort(comparePostings);
+  sorted.sort(comparePostings);
+  const merged: CanonicalPosting[] = [];
+  for (let i = 0; i < sorted.length;) {
+    const first = sorted[i++];
+    let positions: Set<number> | undefined;
+    while (i < sorted.length && comparePostings(first, sorted[i]) === 0) {
+      positions ??= new Set(first.positions);
+      for (const p of sorted[i++].positions) positions.add(p);
+    }
+    if (positions) first.positions = [...positions].sort((a, b) => a - b);
+    merged.push(first);
+  }
+  return merged;
 }
 
 function comparePostings(left: CanonicalPosting, right: CanonicalPosting): number {
@@ -807,7 +874,7 @@ function decodePostingsSection(bytes: Uint8Array): CanonicalPosting[] {
     postings.push(readCanonicalPostingRow(reader));
   }
   reader.assertDone();
-  return normalizePostings(postings);
+  return postings;
 }
 
 export function readCanonicalPostingRow(reader: ByteReader): CanonicalPosting {
@@ -858,6 +925,11 @@ function encodeDocumentsSection(documents: readonly CanonicalDocumentRecord[]): 
     writer.writeUnsigned(document.deleted ? 1 : 0);
   }
   return writer.bytes();
+}
+
+export function decodeSegmentDocuments(bytes: Uint8Array): CanonicalDocumentRecord[] {
+  const section = canonicalSegmentSectionBytes(bytes, CANONICAL_SEGMENT_SECTION.documents);
+  return section ? decodeDocumentsSection(section) : [];
 }
 
 function decodeDocumentsSection(bytes: Uint8Array): CanonicalDocumentRecord[] {
@@ -1757,24 +1829,15 @@ function encodeTermDictionarySection(entries: readonly CanonicalTermDictionaryEn
   const writer = new ByteWriter();
   writer.writeUnsigned(CANONICAL_TERM_DICTIONARY_SCHEMA_ID);
   writer.writeUnsigned(entries.length);
-  const chunks: Uint8Array[] = [];
-  let offset = 0;
+  const body = new ByteWriter();
   for (const entry of entries) {
-    writer.writeFixedUnsigned64(offset);
-    const chunk = encodeTermDictionaryEntry(entry);
-    chunks.push(chunk);
-    offset += chunk.length;
+    writer.writeFixedUnsigned64(body.byteLength());
+    body.writeString(entry.term);
+    body.writeUnsigned(entry.postingsOffset);
+    body.writeUnsigned(entry.postingsByteLength);
+    body.writeUnsigned(entry.postingCount);
   }
-  for (const chunk of chunks) writer.writeBytes(chunk);
-  return writer.bytes();
-}
-
-function encodeTermDictionaryEntry(entry: CanonicalTermDictionaryEntry): Uint8Array {
-  const writer = new ByteWriter();
-  writer.writeString(entry.term);
-  writer.writeUnsigned(entry.postingsOffset);
-  writer.writeUnsigned(entry.postingsByteLength);
-  writer.writeUnsigned(entry.postingCount);
+  writer.writeBytes(body.bytes());
   return writer.bytes();
 }
 
@@ -1858,7 +1921,8 @@ function writeCanonicalValue(writer: ByteWriter, value: unknown): void {
   if (typeof value === 'number') {
     if (Number.isSafeInteger(value)) {
       writer.writeAscii('i');
-      writer.writeBytes(encodeZigZagLeb128(value));
+      if (value >= 0) writer.writeUnsigned(value * 2);
+      else writer.writeBytes(encodeZigZagLeb128(value));
       return;
     }
     writer.writeAscii('d');
@@ -2273,7 +2337,12 @@ class ByteWriter {
   }
 
   writeString(value: string): void {
-    this.writeBytesWithLength(utf8(value.normalize('NFC')));
+    const normalized = value.normalize('NFC');
+    const length = Buffer.byteLength(normalized);
+    this.writeUnsigned(length);
+    this.reserve(length);
+    textEncoder.encodeInto(normalized, this.buffer.subarray(this.length));
+    this.length += length;
   }
 
   writeBytesWithLength(bytes: Uint8Array): void {

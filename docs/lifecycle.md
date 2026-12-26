@@ -501,8 +501,7 @@ stored vector from the attached generation or the response is soft `index-not-re
 cancellation id, and runs through the scheduler. Default query deadline is
 `SEARCH_DAEMON_DEFAULT_SEARCH_DEADLINE_MS = 3000` for `Retrieve` (`protocol.ts:60, 528-532`); a cold
 lifecycle command gets a work-sized deadline `60s + 750ms·files + 5s·MiB`
-(`vaultLifecycleDeadlineMs`, `protocol.ts:539-545`; applied client-side `client.ts:394-397`). A closed
-RPC connection cancels its in-flight requests.
+(`vaultLifecycleDeadlineMs`, `protocol.ts:539-545`; applied client-side `client.ts:394-397`). Default rebuild and refresh requests renew this budget on progress. Explicit deadlines stay fixed. Closing the RPC connection cancels its in-flight requests.
 
 ---
 

@@ -22,7 +22,7 @@ import { vectorGenerationDir, vectorStoreCachePaths } from '../src/daemon/vector
 import { loadVectorGenerationMetadata } from '../src/daemon/vector-store/pool.ts';
 import { admissionPolicy, residentModelKey } from '../src/daemon/model-session/provider-key.ts';
 
-const PINNED_INDEX_BUILD_VERSION = 'daemon-positional-build-v7';
+const PINNED_INDEX_BUILD_VERSION = 'daemon-positional-build-v8';
 const PINNED_ANALYZER_VERSION = 'router-intl-kiwi-link-render-v2';
 const PINNED_BASE_RECIPE_IDENTITY = {
   embeddingSpaceId: '5de614075de7796edb91d5a86f1053f9ea5b0bd4b9ef76f76106e2cc1a0441b7',

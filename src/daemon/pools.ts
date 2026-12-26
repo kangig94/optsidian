@@ -1,3 +1,6 @@
+import { createInlineQueryAnalyzer } from '../core/search/analyzer.js';
+import { kiwiLookup, packKiwiWords, updateKiwiWords } from './search-store/storage-codec.js';
+import { ParseCheckpoints } from './search-store/parse-checkpoints.js';
 import { gpuExecutionProvider } from '../core/search/dense/local-onnx.js';
 import type { SearchTextAnalysis } from '../core/search/analysis/channels.js';
 import type { SearchTextAnalysisOptions } from '../core/search/analysis/query.js';
@@ -58,6 +61,7 @@ export type AnalyzerPoolAnalysis = {
 };
 
 export type AnalyzerPoolTokenization = {
+  kiwiWords?: [string, string[]][];
   analyzerIdentity: SearchAnalyzerIdentity;
   tokens: string[][];
 };
@@ -91,6 +95,28 @@ export type SearchExecutionPreloadOptions = {
   minimumWorkers?: number;
   backgroundRemaining?: boolean;
 };
+
+async function mapIndexBatches<T, R>(
+  batches: readonly T[],
+  parallelism: number,
+  run: (batch: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(batches.length);
+  let next = 0;
+  async function consume() {
+    while (next < batches.length) {
+      const index = next++;
+      try {
+        results[index] = await run(batches[index]);
+      } catch (error) {
+        next = batches.length;
+        throw error;
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(batches.length, parallelism) }, consume));
+  return results;
+}
 
 export class AnalyzerWorkerPool {
   private analyzerIdentityValue: SearchAnalyzerIdentity | undefined;
@@ -132,10 +158,8 @@ export class AnalyzerWorkerPool {
       return { analyzerIdentity, tokens: [] };
     }
     const chunks = chunk(texts, this.pool.microbatchSize);
-    const results = await Promise.all(
-      chunks.map((batch) =>
-        this.pool.run<AnalyzerPoolTokenization>({ type: 'tokenizeBatch', payload: { texts: batch } }, options),
-      ),
+    const results = await mapIndexBatches(chunks, this.pool.size ?? 1, (batch) =>
+      this.pool.run<AnalyzerPoolTokenization>({ type: 'tokenizeBatch', payload: { texts: batch } }, options),
     );
     const analyzerIdentity = commonAnalyzerIdentity(
       results.map((result) => result.analyzerIdentity),
@@ -143,7 +167,7 @@ export class AnalyzerWorkerPool {
     );
     const tokens = results.flatMap((result) => result.tokens);
     this.analyzerIdentityValue = analyzerIdentity;
-    return { analyzerIdentity, tokens };
+    return { analyzerIdentity, tokens, kiwiWords: results.flatMap((result) => result.kiwiWords ?? []) };
   }
 
   async buildSnapshot(
@@ -152,10 +176,11 @@ export class AnalyzerWorkerPool {
     options: WorkerPoolRunOptions,
     searchSettings?: Partial<IndexAffectingSearchSettings>,
     base?: BuildSnapshotBase,
+    checkpoint?: { dir: string; implementation: string },
   ): Promise<BuiltSnapshot> {
     const analyzerIdentity = await this.warmAnalyzerIdentity();
     if (base) {
-      const analyzer = this.buildSnapshotAnalyzer(analyzerIdentity, options);
+      const analyzer = this.buildSnapshotAnalyzer(analyzerIdentity, options, base);
       const built = await buildCanonicalSearchSnapshot({
         vaultRoot,
         analyzer,
@@ -165,6 +190,11 @@ export class AnalyzerWorkerPool {
         reduceSegments: (inputs, progress) => this.reduceBuildSegmentInputs(inputs, options, progress),
         progress: options.onProgress,
       });
+      built.kiwiWords = updateKiwiWords(
+        base.envelope.kiwiWords,
+        analyzer.observedKiwiWords,
+        built.manifest.bm25GlobalStatsRows,
+      );
       this.analyzerIdentityValue = built.diagnostics.analyzer;
       return built;
     }
@@ -174,6 +204,17 @@ export class AnalyzerWorkerPool {
     const effectivePartitionBits = partitionBits ?? DEFAULT_PARTITION_BITS;
     const effectiveSearchSettings = normalizeIndexAffectingSearchSettings(searchSettings);
     const parseBatches = chunk(scan.files, this.pool.microbatchSize);
+    const checkpoints = checkpoint
+      ? new ParseCheckpoints(
+          checkpoint.dir,
+          scan,
+          analyzerIdentity,
+          effectivePartitionBits,
+          effectiveSearchSettings,
+          checkpoint.implementation,
+        )
+      : undefined;
+    const kiwiWords = new Map<string, string[]>();
     const documents = sortParsedBuildDocuments(
       await this.parseBuildDocumentBatches(
         scan.root,
@@ -181,6 +222,8 @@ export class AnalyzerWorkerPool {
         effectivePartitionBits,
         effectiveSearchSettings,
         options,
+        kiwiWords,
+        checkpoints,
       ),
     );
     const partitionEntries = shuffleParsedBuildDocumentsByPartition(documents);
@@ -194,20 +237,46 @@ export class AnalyzerWorkerPool {
       documents: documentProjectionsFromParses(documents, scan.documents),
       segments,
     });
+    built.kiwiWords = packKiwiWords(kiwiWords);
+    if (checkpoints) built.checkpoints = parseBatches.map((batch) => checkpoints.file(batch));
     this.analyzerIdentityValue = built.diagnostics.analyzer;
     return built;
   }
 
-  private buildSnapshotAnalyzer(identity: SearchAnalyzerIdentity, options: WorkerPoolRunOptions): SearchAnalyzer {
+  private buildSnapshotAnalyzer(
+    identity: SearchAnalyzerIdentity,
+    options: WorkerPoolRunOptions,
+    base: BuildSnapshotBase,
+  ): SearchAnalyzer {
+    const table = base.envelope.kiwiWords;
+    const lookup = table ? kiwiLookup(table, new Map()) : undefined;
+    const observedKiwiWords = new Map<string, string[]>();
     return {
+      observedKiwiWords,
       identity,
       tokenize: async (text) => {
         const result = await this.tokenizeBatch([text], options);
         return result.tokens[0] ?? [];
       },
       tokenizeBatch: async (texts) => {
-        const result = await this.tokenizeBatch(texts, options);
-        return result.tokens;
+        const positions: number[] = [];
+        const tokens: string[][] = [];
+        for (const [i, text] of texts.entries()) {
+          const analyzer = lookup && createInlineQueryAnalyzer(identity, text, lookup);
+          if (analyzer) tokens[i] = await analyzer.tokenize(text);
+          else positions.push(i);
+        }
+        if (!positions.length) return tokens;
+        const result = await this.tokenizeBatch(
+          positions.map((i) => texts[i]),
+          options,
+        );
+        for (const [word, tokens] of result.kiwiWords ?? [])
+          if (observedKiwiWords.size < 131072) observedKiwiWords.set(word, tokens);
+        positions.forEach((i, j) => {
+          tokens[i] = result.tokens[j];
+        });
+        return tokens;
       },
     };
   }
@@ -229,15 +298,19 @@ export class AnalyzerWorkerPool {
     partitionBits: number,
     searchSettings: IndexAffectingSearchSettings,
     options: WorkerPoolRunOptions,
+    kiwiWords: Map<string, string[]>,
+    checkpoints?: ParseCheckpoints,
   ): Promise<ParsedBuildDocument[]> {
     options.onProgress?.({ phase: 'parsing', total: totalItems(batches), completed: 0 });
     let completed = 0;
     let indexed = 0;
-    const interval = progressInterval(totalItems(batches));
+    const total = totalItems(batches);
     const workerOptions = withoutProgress(options);
-    const results = await Promise.all(
-      batches.map(async (batch) => {
-        const result = await this.pool.run<ParseBuildDocumentsWorkerResult>(
+    const results = await mapIndexBatches(batches, this.pool.size ?? 1, async (batch) => {
+      const saved = checkpoints?.read(batch);
+      const result =
+        saved ??
+        (await this.pool.run<ParseBuildDocumentsWorkerResult>(
           {
             type: 'parseBuildDocuments',
             payload: {
@@ -248,24 +321,24 @@ export class AnalyzerWorkerPool {
             },
           },
           workerOptions,
-        );
-        const nextCompleted = completed + batch.length;
-        const nextIndexed = indexed + result.documents.length;
-        completed = nextCompleted;
-        indexed = nextIndexed;
-        if (completed === totalItems(batches) || completed % interval === 0) {
-          options.onProgress?.({
-            phase: 'parsing',
-            total: totalItems(batches),
-            completed,
-            current: batch[batch.length - 1],
-            message: `${indexed} indexed`,
-          });
-        }
-        this.analyzerIdentityValue = commonAnalyzerIdentity([result.analyzerIdentity], this.analyzerIdentityValue);
-        return result.documents;
-      }),
-    );
+        ));
+      this.analyzerIdentityValue = commonAnalyzerIdentity([result.analyzerIdentity], this.analyzerIdentityValue);
+      if (!saved) checkpoints?.write(batch, result);
+      for (const [word, tokens] of result.kiwiWords ?? []) {
+        if (kiwiWords.size >= 131072) break;
+        kiwiWords.set(word, tokens);
+      }
+      completed += batch.length;
+      indexed += result.documents.length;
+      options.onProgress?.({
+        phase: 'parsing',
+        total,
+        completed,
+        current: batch[batch.length - 1],
+        message: String(indexed) + ' indexed',
+      });
+      return result.documents;
+    });
     return results.flat();
   }
 
@@ -276,25 +349,23 @@ export class AnalyzerWorkerPool {
     options.onProgress?.({ phase: 'segmenting', total: partitionEntries.length, completed: 0 });
     let completed = 0;
     const workerOptions = withoutProgress(options);
-    const segments = await Promise.all(
-      partitionEntries.map(async ([partitionId, documents]) => {
-        const segment = await this.pool.run<ReduceBuildSegmentWorkerResult>(
-          {
-            type: 'reduceBuildSegment',
-            payload: { mode: 'full', partitionId, documents },
-          },
-          workerOptions,
-        );
-        completed += 1;
-        options.onProgress?.({
-          phase: 'segmenting',
-          total: partitionEntries.length,
-          completed,
-          current: String(partitionId),
-        });
-        return segment;
-      }),
-    );
+    const segments = await mapIndexBatches(partitionEntries, this.pool.size ?? 1, async ([partitionId, documents]) => {
+      const segment = await this.pool.run<ReduceBuildSegmentWorkerResult>(
+        {
+          type: 'reduceBuildSegment',
+          payload: { mode: 'full', partitionId, documents },
+        },
+        workerOptions,
+      );
+      completed += 1;
+      options.onProgress?.({
+        phase: 'segmenting',
+        total: partitionEntries.length,
+        completed,
+        current: String(partitionId),
+      });
+      return segment;
+    });
     return segments;
   }
 
@@ -306,25 +377,23 @@ export class AnalyzerWorkerPool {
     progress?.({ phase: 'segmenting', total: inputs.length, completed: 0 });
     let completed = 0;
     const workerOptions = withoutProgress(options);
-    const segments = await Promise.all(
-      inputs.map(async (input) => {
-        const segment = await this.pool.run<ReduceBuildSegmentWorkerResult>(
-          {
-            type: 'reduceBuildSegment',
-            payload: input,
-          },
-          workerOptions,
-        );
-        completed += 1;
-        progress?.({
-          phase: 'segmenting',
-          total: inputs.length,
-          completed,
-          current: String(input.partitionId),
-        });
-        return segment;
-      }),
-    );
+    const segments = await mapIndexBatches(inputs, this.pool.size ?? 1, async (input) => {
+      const segment = await this.pool.run<ReduceBuildSegmentWorkerResult>(
+        {
+          type: 'reduceBuildSegment',
+          payload: input,
+        },
+        workerOptions,
+      );
+      completed += 1;
+      progress?.({
+        phase: 'segmenting',
+        total: inputs.length,
+        completed,
+        current: String(input.partitionId),
+      });
+      return segment;
+    });
     return segments;
   }
 
@@ -384,6 +453,8 @@ export class SearchExecutionWorkerPool {
     options: WorkerPoolRunOptions,
     preloadOptions: SearchExecutionPreloadOptions = {},
   ): Promise<SearchExecutionPreloadResult[]> {
+    // Shard jobs supply their own query term frequencies.
+    const projection = { ...snapshot, bm25Stats: { ...snapshot.bm25Stats, rows: [] } };
     const allSlotIds = this.pool.slotIds();
     const minimumWorkers = Math.max(
       1,
@@ -392,7 +463,7 @@ export class SearchExecutionWorkerPool {
     await this.pool.warmup(minimumWorkers);
     const blockingSlotIds = this.pool.readySlotIds().slice(0, minimumWorkers);
     const warmed = await this.pool.runOnSlots<SearchExecutionPreloadResult>(
-      { type: 'preloadSnapshot', payload: snapshot },
+      { type: 'preloadSnapshot', payload: projection },
       options,
       blockingSlotIds,
     );
@@ -402,7 +473,7 @@ export class SearchExecutionWorkerPool {
       if (backgroundSlotIds.length > 0) {
         void this.pool
           .runOnSlots<SearchExecutionPreloadResult>(
-            { type: 'preloadSnapshot', payload: snapshot },
+            { type: 'preloadSnapshot', payload: projection },
             options,
             backgroundSlotIds,
           )
@@ -591,7 +662,7 @@ export async function createDaemonPools(
       kind: 'analyzer',
       size: indexWorkers,
       env,
-      microbatchSize: workerCountFromEnv(env, 'OPTSIDIAN_SEARCH_INDEX_MICROBATCH', 128),
+      microbatchSize: workerCountFromEnv(env, 'OPTSIDIAN_SEARCH_INDEX_MICROBATCH', 8),
       autoWarmup: false,
     }),
   );
@@ -786,17 +857,17 @@ function sortBuiltSegmentsByPartitionId(segments: readonly BuiltSegment[]): Buil
 }
 
 function withoutProgress(options: WorkerPoolRunOptions): WorkerPoolRunOptions {
-  const { onProgress: _onProgress, ...rest } = options;
-  return rest;
+  return {
+    ...options,
+    onProgress: undefined,
+    get deadline() {
+      return options.deadline;
+    },
+  };
 }
 
 function totalItems(batches: readonly (readonly unknown[])[]): number {
   return batches.reduce((sum, batch) => sum + batch.length, 0);
-}
-
-function progressInterval(total: number): number {
-  if (total <= 200) return 1;
-  return Math.max(1, Math.floor(total / 100));
 }
 
 function stableJson(value: unknown): string {

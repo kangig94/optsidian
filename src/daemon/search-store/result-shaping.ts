@@ -1,3 +1,4 @@
+import { snippets } from './storage-codec.js';
 import crypto from 'node:crypto';
 import { SEARCH_TOKEN_CHANNELS, emptySearchTokenChannels } from '../../core/search/analysis/channels.js';
 import type {
@@ -34,6 +35,7 @@ export type SharedBytesHandle = {
 };
 
 export type SearchExecutionSnapshotHandle = {
+  bounds?: [string, number][];
   snapshotId: string;
   pinToken: string;
   bm25Stats: PositionalBm25GlobalStats;
@@ -89,7 +91,7 @@ export function documentsByPath(
 }
 
 export function snippetsForDocument(record: PersistedDocumentRecord, queryChannels: SearchTokenChannelTerms) {
-  const corpus = record.snippetCorpus;
+  const corpus = snippets(record.snippetCorpus);
   const scoredByLine = new Map<number, ScoredSnippetLine>();
   for (const line of corpus.lines) {
     if (!snippetLineHasChannels(line) || line.line <= corpus.bodyStartLine || line.text.trim().length === 0) continue;

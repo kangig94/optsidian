@@ -102,7 +102,7 @@ async function runMain(argv: string[]): Promise<void> {
     runConfig(args);
     return;
   }
-  if (command === 'index' && args.positionals[0] === 'warm') {
+  if (command === 'index' && (args.positionals[0] === 'warm' || args.positionals[0] === 'stop')) {
     await runIndex(args);
     return;
   }

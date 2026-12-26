@@ -1,3 +1,4 @@
+import { packSnippets, readSegment } from './storage-codec.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -37,10 +38,12 @@ import {
   compareUtf8,
   corpusSnapshotIdFromManifest,
   decodeCanonicalBm25Section,
+  decodeSegmentDocuments,
   decodeCanonicalSegment,
   encodeCanonicalSegment,
   partitionIdForDocument,
   reduceCanonicalBm25GlobalStats,
+  updateCanonicalBm25GlobalStats,
 } from '../../core/search/segments/canonical.js';
 import type {
   CanonicalBm25FieldStats,
@@ -89,7 +92,7 @@ export const DEFAULT_PARTITION_BITS = 4;
 // The daemon's binary hash is folded only into baseReuseImplementationIdentity,
 // a separate reuse fence that can force a full recompute without changing any
 // content-addressed snapshot or corpus identity.
-export const INDEX_BUILD_VERSION = 'daemon-positional-build-v7';
+export const INDEX_BUILD_VERSION = 'daemon-positional-build-v8';
 export { INDEX_AFFECTING_SEARCH_SETTINGS_HASH };
 
 type BuildInput = {
@@ -103,6 +106,8 @@ type BuildInput = {
 };
 
 export type BuildSnapshotBase = {
+  verified?: { bytes: ReadonlyMap<string, Uint8Array>; stats: ReadonlyMap<string, readonly CanonicalBm25FieldStats[]> };
+  scanCache?: BuildScanCache;
   envelope: SnapshotEnvelope;
   segmentsDir: string;
   baseReuseImplementationIdentity?: string;
@@ -129,6 +134,7 @@ export type ParseBuildDocumentBatchInput = {
 };
 
 export type ParseBuildDocumentBatchResult = {
+  kiwiWords?: [string, string[]][];
   analyzerIdentity: SearchAnalyzer['identity'];
   documents: ParsedBuildDocument[];
 };
@@ -169,7 +175,7 @@ type BuildSnapshotPersistedDocumentProjection = {
   partitionId: number;
   title: string;
   tags: readonly string[];
-  snippetCorpus: ParsedSnippetCorpus;
+  snippetCorpus: ParsedBuildDocument['snippetCorpus'];
 };
 
 type BuildSnapshotDocumentLinkProjection = {
@@ -185,6 +191,7 @@ export type BuildSnapshotDocumentProjection = {
 };
 
 export type BuildSnapshotFromSegmentsInput = {
+  base?: BuildSnapshotBase;
   vaultRoot?: string;
   scannedPaths?: readonly string[];
   analyzerIdentity: SearchAnalyzer['identity'];
@@ -221,7 +228,7 @@ export async function buildCanonicalSearchSnapshot(input: BuildInput): Promise<B
   const partitionBits = input.partitionBits ?? DEFAULT_PARTITION_BITS;
   const searchSettings = normalizeIndexAffectingSearchSettings(input.searchSettings);
   input.progress?.({ phase: 'scanning', completed: 0 });
-  const scan = scanBuildDocuments(input.vaultRoot);
+  const scan = scanBuildDocuments(input.vaultRoot, input.base?.scanCache);
   input.progress?.({ phase: 'scanning', total: scan.files.length, completed: scan.files.length });
   const identityTuple = snapshotIdentityTupleForAnalyzerIdentity(
     input.analyzer.identity,
@@ -311,6 +318,7 @@ async function buildCanonicalSearchSnapshotIncremental(
     searchSettings,
     documents,
     segments,
+    base,
   });
 }
 
@@ -329,7 +337,14 @@ export function buildCanonicalSearchSnapshotFromSegments(input: BuildSnapshotFro
         input.scannedPaths ?? documents.map((document) => document.liveManifest.path),
       )
     : [];
-  const bm25GlobalStats = reduceBuiltSegmentBm25Stats(builtSegments);
+  const bm25GlobalStats = input.base?.verified
+    ? updateCanonicalBm25GlobalStats(
+        input.base.envelope.manifest,
+        input.base.verified.stats,
+        new Map(builtSegments.map((segment) => [segment.hash, segment.bm25Stats])),
+        SEARCH_TOKEN_CHANNELS,
+      )
+    : reduceBuiltSegmentBm25Stats(builtSegments);
   const liveRecords = documents.map((document) => ({
     documentId: document.liveManifest.documentId,
     path: document.liveManifest.path,
@@ -370,14 +385,10 @@ export function buildCanonicalSearchSnapshotFromSegments(input: BuildSnapshotFro
     partitionId: document.persisted.partitionId,
     title: document.persisted.title,
     tags: [...document.persisted.tags],
-    snippetCorpus: {
-      bodyStartLine: document.persisted.snippetCorpus.bodyStartLine,
-      fallback: document.persisted.snippetCorpus.fallback,
-      lines: document.persisted.snippetCorpus.lines.map((line) => ({
-        ...line,
-        segmentId: segmentByDocumentId.get(document.liveManifest.documentId) ?? '',
-      })),
-    },
+    snippetCorpus: bindSnippetSegment(
+      document.persisted.snippetCorpus,
+      segmentByDocumentId.get(document.liveManifest.documentId) ?? '',
+    ),
   }));
 
   return {
@@ -396,6 +407,14 @@ export function buildCanonicalSearchSnapshotFromSegments(input: BuildSnapshotFro
       analyzer: input.analyzerIdentity,
     },
   };
+}
+
+function bindSnippetSegment(
+  corpus: ParsedBuildDocument['snippetCorpus'],
+  segmentId: string,
+): PersistedDocumentRecord['snippetCorpus'] {
+  if ('zstd' in corpus) return { ...corpus, segmentId };
+  return { ...corpus, lines: corpus.lines.map((line) => ({ ...line, segmentId })) };
 }
 
 export function snapshotIdentityTuple(
@@ -489,34 +508,65 @@ function searchModelIdentity(
   };
 }
 
-export function scanBuildDocuments(vaultRoot: string): BuildDocumentScan {
+export type BuildScanCache = Map<
+  string,
+  { size: number; mtimeMs: number; ctimeMs: number; ino: number; record: BuildDocumentScanRecord }
+>;
+export function scanBuildDocuments(
+  vaultRoot: string,
+  cache?: BuildScanCache,
+  verifyContent = false,
+): BuildDocumentScan {
   const root = vaultRealpath(vaultRoot);
   const files = walkFiles(root, root, { includeHidden: false, all: false })
     .map((abs) => vaultRelative(root, abs))
     .sort((left, right) => compareNormalized(left, right));
+  if (cache) {
+    const live = new Set(files);
+    for (const rel of cache.keys()) if (!live.has(rel)) cache.delete(rel);
+  }
   const documents = files
-    .map((relPath) => scanBuildDocument(root, relPath))
+    .map((relPath) => scanBuildDocument(root, relPath, cache, verifyContent))
     .filter((document): document is BuildDocumentScanRecord => document !== undefined);
   return { root, files, documents };
 }
 
-function scanBuildDocument(vaultRoot: string, relPath: string): BuildDocumentScanRecord | undefined {
+function scanBuildDocument(
+  vaultRoot: string,
+  relPath: string,
+  cache?: BuildScanCache,
+  verifyContent = false,
+): BuildDocumentScanRecord | undefined {
   const abs = path.join(vaultRoot, relPath);
-  let bytes: Buffer;
+  let bytes: Buffer | undefined;
   let text: string;
+  let stamp;
   try {
-    bytes = fs.readFileSync(abs);
+    if (cache) {
+      const { size, mtimeMs, ctimeMs, ino } = fs.statSync(abs);
+      const old = cache.get(relPath);
+      if (old && old.size === size && old.mtimeMs === mtimeMs && old.ctimeMs === ctimeMs && old.ino === ino) {
+        if (!verifyContent) return old.record;
+        bytes = fs.readFileSync(abs);
+        if (sha256(bytes) === old.record.contentHash) return old.record;
+      }
+      stamp = { size, mtimeMs, ctimeMs, ino };
+      cache.delete(relPath);
+    }
+    bytes ??= fs.readFileSync(abs);
     text = decodeUtf8(bytes, relPath);
   } catch {
     return undefined;
   }
   const { parsedLinks } = parseMarkdownNoteLinks(relPath, text);
-  return {
+  const record = {
     relPath,
     path: normalizeVaultRelativePath(relPath),
     contentHash: sha256(bytes),
     unresolvedLinks: parsedLinks.unresolvedLinks,
   };
+  if (stamp) cache?.set(relPath, { ...stamp, record });
+  return record;
 }
 
 async function parseVaultDocuments(
@@ -562,8 +612,19 @@ export async function parseBuildDocumentBatch(
     );
     if (parsed) documents.push(parsed);
   }
+  // Queries often omit particles. Ask Kiwi for the standalone forms too, since
+  // tokenizing a stem by itself need not produce the same analysis.
+  if (analyzer.observedKiwiWords) {
+    const forms = new Set<string>();
+    for (const tokens of analyzer.observedKiwiWords.values()) {
+      for (const token of tokens) if (!analyzer.observedKiwiWords.has(token)) forms.add(token);
+      if (forms.size >= 128) break;
+    }
+    if (forms.size) await analyzer.tokenizeBatch([...forms]);
+  }
   return {
     analyzerIdentity: analyzer.identity,
+    ...(analyzer.observedKiwiWords ? { kiwiWords: [...analyzer.observedKiwiWords] } : {}),
     documents,
   };
 }
@@ -663,7 +724,7 @@ function reduceBuildSegmentWithBase(
   freshDocuments: readonly ParsedBuildDocument[],
   base: ReduceBuildSegmentBaseInput,
 ): BuiltSegment {
-  const bytes = fs.readFileSync(safeSegmentPath(base.segmentsDir, base.segmentHash));
+  const bytes = readSegment(safeSegmentPath(base.segmentsDir, base.segmentHash));
   const actualHash = sha256(bytes);
   if (actualHash !== base.segmentHash) {
     throw new Error(`incremental build base segment hash mismatch for ${base.segmentHash}`);
@@ -739,15 +800,21 @@ async function parseBuildDocument(
   const renderedLineSpans = renderedLineSpanEntries(lineSpans);
   const bodyBudget = bodyIndexBudgetForText(renderedNote.body);
   const snippetLineInputs = snippetLineAnalysisInputs(lineSpans, bodyBudget, renderedLineSpans);
+  const lines = snippetLineInputs.map((line) => line.analysisText);
+  // The router splits at whitespace and keeps the first occurrence of each token.
+  const shareLines =
+    analyzer.identity.name === 'router' &&
+    lines.join('\n') === bodyBudget.bodyLexicalText.replaceAll('\r\n', '\n').replace(/\n$/u, '');
   const tokenized = await analyzer.tokenizeBatch([
     renderedNote.path,
     renderedNote.title,
     renderedNote.aliases.join(' '),
     renderedNote.tags.join(' '),
     renderedNote.headings.join(' '),
-    bodyBudget.bodyLexicalText,
-    ...snippetLineInputs.map((line) => line.analysisText),
+    ...(shareLines ? [] : [bodyBudget.bodyLexicalText]),
+    ...lines,
   ]);
+  if (shareLines) tokenized.splice(5, 0, [...new Set(tokenized.slice(5).flat())]);
   const bodyMorphTokens = normalizeTokenSequence(tokenized[5] ?? []).slice(0, bodyBudget.bodyMorphMaxTokens);
   const fields = {
     path: searchFieldTokenTexts(renderedNote.path, tokenized[0] ?? [], { ngram: searchSettings.ngram }),
@@ -818,10 +885,12 @@ async function parseBuildDocument(
     positionTokens,
     canonicalRecord,
     partitionId,
-    snippetCorpus: snippetCorpusEntries(
-      documentId,
-      lineSpans,
-      lineSnippetEntries(documentId, snippetLineInputs, tokenized.slice(6), searchSettings),
+    snippetCorpus: packSnippets(
+      snippetCorpusEntries(
+        documentId,
+        lineSpans,
+        lineSnippetEntries(documentId, snippetLineInputs, tokenized.slice(6), searchSettings),
+      ),
     ),
   };
 }
@@ -1066,15 +1135,18 @@ function readReusableBasePartitions(
   for (const partitionId of partitionIds) {
     const descriptor = byPartition.get(partitionId);
     if (!descriptor) throw new Error(`incremental build base is missing partition ${partitionId}`);
-    const bytes = fs.readFileSync(safeSegmentPath(base.segmentsDir, descriptor.segmentHash));
+    const bytes =
+      base.verified?.bytes.get(descriptor.segmentHash) ??
+      readSegment(safeSegmentPath(base.segmentsDir, descriptor.segmentHash));
     const actualHash = sha256(bytes);
     if (actualHash !== descriptor.segmentHash) {
       throw new Error(`incremental build base segment hash mismatch for ${descriptor.segmentHash}`);
     }
-    const decoded = decodeCanonicalSegment(bytes);
+    const canonicalDocuments = decodeSegmentDocuments(bytes);
     const bm25Bytes = canonicalSegmentSectionBytes(bytes, CANONICAL_SEGMENT_SECTION.bm25);
-    const bm25Stats = bm25Bytes ? decodeCanonicalBm25Section(bm25Bytes) : [];
-    const canonicalDocuments = decoded.documents ?? [];
+    const bm25Stats =
+      base.verified?.stats.get(descriptor.segmentHash) ?? (bm25Bytes ? decodeCanonicalBm25Section(bm25Bytes) : []);
+
     const documentIds = canonicalDocuments.map((document) => document.documentId);
     if (documentIds.length !== descriptor.documentCount) {
       throw new Error(`incremental build base partition ${partitionId} document count mismatch`);
@@ -1140,11 +1212,14 @@ function persistedProjectionFromBaseDocument(
     partitionId: document.partitionId,
     title: document.title,
     tags: [...document.tags],
-    snippetCorpus: {
-      bodyStartLine: document.snippetCorpus.bodyStartLine,
-      fallback: document.snippetCorpus.fallback,
-      lines: document.snippetCorpus.lines.map(({ segmentId: _segmentId, ...line }) => ({ ...line })),
-    },
+    snippetCorpus:
+      'zstd' in document.snippetCorpus
+        ? document.snippetCorpus
+        : {
+            bodyStartLine: document.snippetCorpus.bodyStartLine,
+            fallback: document.snippetCorpus.fallback,
+            lines: document.snippetCorpus.lines.map(({ segmentId: _segmentId, ...line }) => ({ ...line })),
+          },
   };
 }
 
@@ -1165,9 +1240,11 @@ function sortBuiltSegmentsByPartitionId(segments: readonly BuiltSegment[]): Buil
 }
 
 function baseSnapshotIdentityMatches(base: BuildSnapshotBase, expected: SnapshotIdentityTuple): boolean {
-  if (base.envelope.snapshotId !== sha256(canonicalSnapshotManifestBytes(base.envelope.manifest))) return false;
+  if (!base.verified && base.envelope.snapshotId !== sha256(canonicalSnapshotManifestBytes(base.envelope.manifest)))
+    return false;
   if (base.envelope.canonicalManifestSha256 !== base.envelope.snapshotId) return false;
   if (
+    !base.verified &&
     base.envelope.corpusSnapshotId !== undefined &&
     base.envelope.corpusSnapshotId !== corpusSnapshotIdFromManifest(base.envelope.manifest)
   ) {

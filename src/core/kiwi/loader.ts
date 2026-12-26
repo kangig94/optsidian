@@ -122,16 +122,25 @@ export async function loadKiwiAnalyzer(options: LoadKiwiAnalyzerOptions = {}): P
     throw new Error('Kiwi analyzer was constructed but is not ready');
   }
 
+  const words = new Map<string, string[]>();
   let disposed = false;
   return {
     identity: kiwiAnalyzerIdentity(),
     tokens(text: string): string[] {
       if (disposed) throw new Error('Kiwi analyzer has been disposed');
-      return filteredKiwiTokenStrings(loaded.tokenize(text));
+      const cached = words.get(text);
+      if (cached) return cached.slice();
+      const tokens = filteredKiwiTokenStrings(loaded.tokenize(text));
+      if (text.length <= 64) {
+        if (words.size >= 131072) words.clear();
+        words.set(text, tokens.slice());
+      }
+      return tokens;
     },
     async dispose(): Promise<void> {
       if (disposed) return;
       disposed = true;
+      words.clear();
       await loaded.dispose();
     },
   };

@@ -772,7 +772,8 @@ parentPort.on("message", (message) => {
   }
 });
 
-test('worker pool can defer warmup until first job', async () => {
+test('worker pool defers warmup and recreates retired idle analyzers', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const { DaemonWorkerPool } = await import('../src/daemon/worker-pool.ts');
   const root = tempRoot();
   const workerScript = path.join(root, 'lazy-warmup.mjs');
@@ -819,6 +820,10 @@ parentPort.on("message", (message) => {
     );
     assert.equal(fs.readFileSync(logPath, 'utf8'), 'warmup\njob\n');
     assert.equal(pool.stats().ready, 1);
+    t.mock.timers.tick(30001);
+    assert.equal(pool.stats().workers, 0);
+    await pool.run({ type: 'analyzeQuery' }, { deadline: Date.now() + 1000, cancellationId: 'after-idle' });
+    assert.equal(fs.readFileSync(logPath, 'utf8'), 'warmup\njob\nwarmup\njob\n');
   } finally {
     await pool.close();
   }
@@ -3257,6 +3262,8 @@ test('lifecycle deadlines scale with vault markdown count and bytes', async () =
         if (request.method === 'Status') {
           return statusResult(record);
         }
+        if (request.method === 'Refresh' || request.method === 'Rebuild')
+          return { ok: true, command: 'index', snapshotId: 'snap-a' };
         if (request.method === 'LoadVault') {
           return {
             ok: true,
@@ -3293,6 +3300,10 @@ test('lifecycle deadlines scale with vault markdown count and bytes', async () =
   assert.ok(loadRequest.deadline >= before + expected - 100);
   assert.ok(loadRequest.deadline <= Date.now() + expected + 1000);
 
+  await client.rebuild({ vault });
+  assert.equal(requests.at(-1).renewOnProgress, true);
+  await client.refresh({ vault, deadlineMs: 1000 });
+  assert.equal(requests.at(-1).renewOnProgress, undefined);
   const beforeSearch = Date.now();
   await client.search({ vault, query: 'alpha', limit: 1 });
   const searchRequest = requests.find((request) => request.method === 'Search');

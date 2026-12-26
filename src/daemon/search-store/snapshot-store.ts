@@ -1,3 +1,7 @@
+import { readSegment, storeSegment, snippets as unpackSnippets, verifySnippets } from './storage-codec.js';
+import { snapshotBm25SingleTermBounds } from './search-execution-state.js';
+import { buildSearchSnapshotFromSegments } from '../../core/search/retrieval/positional/snapshot.js';
+import { kiwiLookup } from './storage-codec.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -13,10 +17,15 @@ import type { SearchTokenChannel } from '../../core/search/analysis/channels.js'
 import {
   canonicalBm25GlobalStatsHash,
   corpusSnapshotIdFromManifest,
+  canonicalSegmentSectionBytes,
+  CANONICAL_SEGMENT_SECTION,
+  decodeCanonicalBm25Section,
+  decodeSegmentDocuments,
   decodeCanonicalSegment,
   canonicalValueBytes,
   partitionIdForDocument,
   reduceCanonicalBm25GlobalStats,
+  updateCanonicalBm25GlobalStats,
   snapshotIdFromManifest,
 } from '../../core/search/segments/canonical.js';
 import type { CanonicalBm25FieldStats, CanonicalDocumentRecord } from '../../core/search/segments/canonical.js';
@@ -68,7 +77,7 @@ import {
 } from '../../core/search/retrieval/link.js';
 import { POSITIONAL_RETRIEVER_IDENTITY } from '../../core/search/retrieval/positional/retriever.js';
 import { recordVaultAccess, recentVaultAccessRoots } from '../../core/vault-access.js';
-import { vaultRelative, walkFiles } from '../../core/path.js';
+
 import { readOptsidianSettings, searchNgramEnabled, type OptsidianSettings } from '../../core/settings.js';
 import {
   normalizeIndexAffectingSearchSettings,
@@ -87,6 +96,7 @@ import {
   snapshotIdentityTuple,
   snapshotIdentityTupleForAnalyzerIdentity,
   scanBuildDocuments,
+  type BuildScanCache,
   type BuildSnapshotBase,
 } from './builder.js';
 import { computeBaseReuseImplementationIdentity, type BaseReuseImplementationIdentity } from './base-reuse-identity.js';
@@ -201,6 +211,7 @@ export type SnapshotMutationResult = {
 };
 
 export type SnapshotRequestContext = {
+  renewOnProgress?: boolean;
   deadline?: number;
   cancellationId?: string;
   progress?: (progress: SearchIndexProgressUpdate) => void;
@@ -220,6 +231,7 @@ export type SnapshotDirtyFoldResult = {
 };
 
 type SnapshotBuilderInput = {
+  checkpoint?: { dir: string; implementation: string };
   vaultRoot: string;
   partitionBits: number;
   searchSettings: IndexAffectingSearchSettings;
@@ -318,6 +330,7 @@ type SnapshotContentDelta = {
 };
 
 type LoadedSnapshot = {
+  kiwiLookup?: (word: string) => string[] | undefined;
   vaultRoot: string;
   vaultKey: string;
   snapshotId: string;
@@ -325,7 +338,8 @@ type LoadedSnapshot = {
   view: SnapshotView;
   linkGraph: LinkGraphView;
   documentsByDocumentId: Map<string, PersistedDocumentRecord>;
-  documentBytes: Uint8Array;
+  documentBytes?: Uint8Array;
+  segmentStats: Map<string, readonly CanonicalBm25FieldStats[]>;
   segmentBytes: Map<string, Uint8Array>;
   bm25Stats: PositionalBm25GlobalStats;
   byteLength: number;
@@ -435,7 +449,7 @@ type SearchArtifactGcReservation = {
 };
 
 const DEFAULT_COUNT_CAP = 8;
-const DEFAULT_BYTE_CAP = 128 * 1024 * 1024;
+const DEFAULT_BYTE_CAP = 256 * 1024 * 1024;
 const DEFAULT_RETENTION_COUNT = 8;
 const TMP_STALE_MS = 5 * 60 * 1000;
 const EMBEDDING_DOCUMENT_SLICE_SIZE = 32;
@@ -468,6 +482,13 @@ export class DaemonSnapshotStore implements SnapshotStore {
   private readonly reclamationAuthority: SharedReclamationAuthority;
   private readonly tenancyFence: TenancyFenceProvider & { writerToken?: CurrentWriterToken };
   private readonly publisherLaneCancellation: NonNullable<DaemonSnapshotStoreOptions['publisherLaneCancellation']>;
+  private lastScan?: { root: string; cache: BuildScanCache };
+
+  private scanCache(root: string) {
+    if (this.lastScan?.root !== root) this.lastScan = { root, cache: new Map() };
+    return this.lastScan.cache;
+  }
+  private pendingPublication?: { envelope: SnapshotEnvelope; segments: Map<string, Uint8Array> };
   private readonly loaded = new Map<string, LoadedSnapshot>();
   private readonly verifiedEnvelopes = new Map<string, { mtimeMs: number; size: number; envelope: SnapshotEnvelope }>();
   private readonly activeByVault = new Map<string, string>();
@@ -618,6 +639,7 @@ export class DaemonSnapshotStore implements SnapshotStore {
   async journalSaveDirtyMarks(vaultRoot: string, dirtyMarks: readonly SnapshotDirtyMark[]): Promise<number[]> {
     if (dirtyMarks.length === 0) return [];
     const paths = this.paths(vaultRoot);
+    for (const mark of dirtyMarks) this.scanCache(paths.vaultRoot).delete(mark.path);
     const operations = await this.publisherFor(paths).enqueueDirtyMarks(dirtyMarks);
     return operations.map((operation) => operation.journalSeq);
   }
@@ -625,6 +647,7 @@ export class DaemonSnapshotStore implements SnapshotStore {
   journalPendingDebounce(vaultRoot: string, dirtyMarks: readonly SnapshotDirtyMark[]): void {
     if (dirtyMarks.length === 0) return;
     const paths = this.paths(vaultRoot);
+    for (const mark of dirtyMarks) this.scanCache(paths.vaultRoot).delete(mark.path);
     this.publisherFor(paths).enqueueDebouncedDirtyMarks(dirtyMarks);
   }
 
@@ -752,7 +775,9 @@ export class DaemonSnapshotStore implements SnapshotStore {
     const paths = this.paths(vaultRoot);
     if (snapshotId !== undefined) assertValidSnapshotId(snapshotId);
     const pinned = await this.withLifecycleStore(paths, async () => {
-      const activeSnapshotId = snapshotId ?? (await this.ensureActiveSnapshot(paths.vaultRoot, context));
+      const previous = snapshotId === undefined ? this.previousSnapshotDuringBuild(paths) : undefined;
+      const stale = previous !== undefined;
+      const activeSnapshotId = snapshotId ?? previous ?? (await this.ensureActiveSnapshot(paths.vaultRoot, context));
       const reservation = this.reserveSnapshotPinArtifacts(paths, activeSnapshotId);
       try {
         const loaded = await this.ensureLoaded(paths, activeSnapshotId);
@@ -762,13 +787,14 @@ export class DaemonSnapshotStore implements SnapshotStore {
         recordVaultAccess(paths.vaultRoot, { env: this.env, nowMs: loaded.lastAccessMs });
         const pinToken = `${paths.storeId}:${activeSnapshotId}:${loaded.refCount}:${Date.now()}:${Math.random().toString(16).slice(2)}`;
         loaded.pinTokens.add(pinToken);
-        return { activeSnapshotId, loaded, pinToken };
+        return { activeSnapshotId, loaded, pinToken, stale };
       } finally {
         reservation?.release();
       }
     });
     this.enforceBudget();
     return {
+      ...(pinned.stale ? { stale: true } : {}),
       snapshotId: pinned.activeSnapshotId,
       view: pinned.loaded.view,
       pinToken: pinned.pinToken,
@@ -807,10 +833,11 @@ export class DaemonSnapshotStore implements SnapshotStore {
     context: SnapshotRequestContext = {},
   ): Promise<LexicalReadContextResult> {
     const paths = this.paths(vaultRoot);
-    let pinned: { loaded: LoadedSnapshot; pinToken: string } | undefined;
+    let pinned: { loaded: LoadedSnapshot; pinToken: string; stale: boolean } | undefined;
     try {
       pinned = await this.withLifecycleStore(paths, async () => {
-        const snapshotId = await this.ensureActiveSnapshot(paths.vaultRoot, context);
+        const previous = this.previousSnapshotDuringBuild(paths);
+        const snapshotId = previous ?? (await this.ensureActiveSnapshot(paths.vaultRoot, context));
         const reservation = this.reserveSnapshotPinArtifacts(paths, snapshotId);
         try {
           const loaded = await this.ensureLoaded(paths, snapshotId, { touchCache: false });
@@ -819,7 +846,7 @@ export class DaemonSnapshotStore implements SnapshotStore {
           this.vaultAccessMs.set(paths.storeId, loaded.lastAccessMs);
           const pinToken = `${paths.storeId}:${snapshotId}:lexical:${loaded.refCount}:${Date.now()}:${Math.random().toString(16).slice(2)}`;
           loaded.pinTokens.add(pinToken);
-          return { loaded, pinToken };
+          return { loaded, pinToken, stale: previous !== undefined };
         } finally {
           reservation?.release();
         }
@@ -833,6 +860,7 @@ export class DaemonSnapshotStore implements SnapshotStore {
         status: 'ready',
         readContext: {
           lexicalPin: {
+            ...(pinned.stale ? { stale: true } : {}),
             snapshotId: pinned.loaded.snapshotId,
             view: pinned.loaded.view,
             pinToken: pinned.pinToken,
@@ -1169,13 +1197,18 @@ export class DaemonSnapshotStore implements SnapshotStore {
     this.enforceBudget();
   }
 
-  snapshotHandleForPin(pin: PinnedSnapshot): SearchExecutionSnapshotHandle {
+  snapshotHandleForPin(pin: PinnedSnapshot, includeDocuments = true): SearchExecutionSnapshotHandle {
     const snapshot = this.loadedForPin(pin);
     return {
       snapshotId: snapshot.snapshotId,
       pinToken: pin.pinToken,
       bm25Stats: snapshot.bm25Stats,
-      documents: sharedHandle(snapshot.documentBytes),
+      bounds: snapshot.envelope.bounds?.entries,
+      documents: includeDocuments
+        ? sharedHandle(
+            (snapshot.documentBytes ??= sharedBytes(Buffer.from(JSON.stringify(snapshot.envelope.documents)))),
+          )
+        : EMPTY_DOCUMENTS,
       linkGraph: linkGraphData(snapshot.linkGraph),
       segments: envelopePartitionsBySegmentId(snapshot.envelope).map((partition) => {
         const bytes = snapshot.segmentBytes.get(partition.segmentHash);
@@ -1187,6 +1220,10 @@ export class DaemonSnapshotStore implements SnapshotStore {
         };
       }),
     };
+  }
+
+  kiwiLookupForPin(pin: PinnedSnapshot) {
+    return this.loadedForPin(pin).kiwiLookup;
   }
 
   documentsForPin(pin: PinnedSnapshot): ReadonlyMap<string, PersistedDocumentRecord> {
@@ -1232,7 +1269,7 @@ export class DaemonSnapshotStore implements SnapshotStore {
     this.markSweepGc(paths);
     const active = this.currentEdition(paths);
     if (active && this.snapshotIdentityMatches(paths, active.corpus.snapshotId)) {
-      const delta = this.snapshotContentDelta(paths, active.corpus.snapshotId);
+      const delta = this.snapshotContentDelta(paths, active.corpus.snapshotId, true);
       if (delta?.changedCount === 0) {
         try {
           await this.ensureLoaded(paths, active.corpus.snapshotId);
@@ -1277,6 +1314,12 @@ export class DaemonSnapshotStore implements SnapshotStore {
     };
   }
 
+  private previousSnapshotDuringBuild(paths: SearchStoreCachePaths) {
+    if (!this.publisherFor(paths).isIndexing) return undefined;
+    const snapshotId = this.currentEdition(paths)?.corpus.snapshotId;
+    return snapshotId && this.snapshotIdentityMatches(paths, snapshotId) ? snapshotId : undefined;
+  }
+
   private async ensureActiveSnapshot(vaultRoot: string, context: SnapshotRequestContext = {}): Promise<string> {
     const paths = this.paths(vaultRoot);
     await this.recoverVault(paths);
@@ -1292,6 +1335,7 @@ export class DaemonSnapshotStore implements SnapshotStore {
         return active.corpus.snapshotId;
       } catch {
         this.loaded.delete(loadedKey(paths.storeId, active.corpus.snapshotId));
+        return this.publishFreshSnapshot(vaultRoot, context, { intentKind: 'refresh' });
       }
     }
     return this.publishFreshSnapshot(vaultRoot, context, {
@@ -1313,6 +1357,8 @@ export class DaemonSnapshotStore implements SnapshotStore {
     const prepareRetrieval = this.denseEnabled && options.prepareRetrieval;
     const result = await publisher.enqueue({
       kind: options.intentKind ?? 'refresh',
+      renewOnProgress: context.renewOnProgress,
+      effects: this.publisherLaneEffects(paths),
       scanBoundary,
       deadline: context.deadline,
       cancellationId: context.cancellationId,
@@ -1365,11 +1411,16 @@ export class DaemonSnapshotStore implements SnapshotStore {
   ): Promise<BuiltSnapshot> {
     return this.snapshotBuilder
       ? this.snapshotBuilder({
+          checkpoint: this.baseReuseImplementationIdentity.identity
+            ? { dir: paths.tmpDir, implementation: this.baseReuseImplementationIdentity.identity }
+            : undefined,
           vaultRoot: paths.vaultRoot,
           partitionBits: this.partitionBits,
           searchSettings: this.searchSettings,
           base,
-          deadline: context.deadline,
+          get deadline() {
+            return context.deadline;
+          },
           cancellationId: context.cancellationId,
           progress: context.progress,
         })
@@ -1410,21 +1461,31 @@ export class DaemonSnapshotStore implements SnapshotStore {
     }
     await storeLinkGraphSidecar(paths, linkGraphSidecar, { durableRenameLinkGraph: this.renameLinkGraph });
 
+    const sharedSegments = new Map<string, Uint8Array>();
     for (const [index, segment] of built.segments.entries()) {
       assertValidContentHash(segment.hash, 'segment hash');
       const target = safeSegmentPath(paths.segmentsDir, segment.hash);
       let published = false;
       if (fs.existsSync(target)) {
-        const existingHash = sha256(fs.readFileSync(target));
+        let existingHash;
+        try {
+          const verified = readSegment(target, segment.bytes);
+          existingHash = sha256(verified);
+          if (existingHash === segment.hash) sharedSegments.set(segment.hash, verified);
+        } catch {
+          // An unreadable segment must be replaced from the verified build.
+        }
         if (existingHash === segment.hash) published = true;
         else fs.rmSync(target, { force: true });
       }
       if (!published) {
         const tmp = path.join(paths.tmpDir, `${segment.hash}.${process.pid}.${randomTmpSuffix()}.segment.tmp`);
-        writePrivateFileSync(tmp, segment.bytes, 'Optsidian search segment');
+        writePrivateFileSync(tmp, storeSegment(segment.bytes), 'Optsidian search segment');
         fsyncFileSync(tmp);
         fsyncDirSync(paths.tmpDir);
-        const actual = sha256(fs.readFileSync(tmp));
+        const verified = readSegment(tmp);
+        const actual = sha256(verified);
+        sharedSegments.set(segment.hash, verified);
         if (actual !== segment.hash) throw new Error(`segment hash verification failed for ${segment.hash}`);
         await this.renameSegment(tmp, target);
         fsyncDirSync(paths.segmentsDir);
@@ -1437,11 +1498,31 @@ export class DaemonSnapshotStore implements SnapshotStore {
       });
     }
 
+    const scoringSnapshot = buildSearchSnapshotFromSegments({
+      snapshotId: built.snapshotId,
+      segments: built.segments.map((segment) => ({
+        segmentId: segment.hash,
+        partitionId: segment.partitionId,
+        bytes: sharedSegments.get(segment.hash) ?? segment.bytes,
+      })),
+      bm25Stats: positionalBm25GlobalStatsFromManifest(built.manifest),
+      validateProjection: false,
+    });
+    const entries = [...snapshotBm25SingleTermBounds(scoringSnapshot)];
+    envelope.bounds = { entries, checksum: crypto.hash('sha256', JSON.stringify([built.snapshotId, entries])) };
     const manifestPath = path.join(paths.snapshotsDir, built.snapshotId);
     const manifestTmp = path.join(paths.tmpDir, `${built.snapshotId}.${process.pid}.${randomTmpSuffix()}.manifest.tmp`);
-    writePrivateFileSync(manifestTmp, `${JSON.stringify(envelope)}\n`, 'Optsidian search snapshot manifest');
+    const serialized = Buffer.from(JSON.stringify(envelope) + '\n');
+    writePrivateFileSync(manifestTmp, serialized, 'Optsidian search snapshot manifest');
     fsyncFileSync(manifestTmp);
     await this.renameManifest(manifestTmp, manifestPath);
+    if (
+      !fs.readFileSync(manifestPath).equals(serialized) ||
+      snapshotIdFromManifest(envelope.manifest) !== built.snapshotId
+    )
+      throw new Error('snapshot manifest verification failed');
+    this.rememberEnvelope(manifestPath, fs.statSync(manifestPath), envelope);
+    this.pendingPublication = { envelope, segments: sharedSegments };
     fsyncDirSync(paths.snapshotsDir);
 
     await this.recoverVault(paths);
@@ -1472,6 +1553,7 @@ export class DaemonSnapshotStore implements SnapshotStore {
     const publisher = this.publisherFor(paths);
     return publisher.enqueue({
       kind: 'dense-publication',
+      effects: this.publisherLaneEffects(paths),
       ...(options.force ? { force: true } : {}),
       ...(target
         ? {
@@ -1778,26 +1860,45 @@ export class DaemonSnapshotStore implements SnapshotStore {
     return loaded;
   }
 
+  private residentBase(paths: SearchStoreCachePaths) {
+    const active = this.activeByVault.get(paths.storeId);
+    return (
+      (active ? this.loaded.get(loadedKey(paths.storeId, active)) : undefined) ??
+      [...this.loaded.values()].reverse().find((s) => s.vaultKey === paths.storeId)
+    );
+  }
+
   private loadEnvelope(paths: SearchStoreCachePaths, envelope: SnapshotEnvelope): LoadedSnapshot {
+    for (const document of envelope.documents) verifySnippets(document.snippetCorpus);
     const documentsByDocumentId = new Map(envelope.documents.map((document) => [document.documentId, document]));
     const segmentBytes = new Map<string, Uint8Array>();
-    const segmentStats: Array<readonly CanonicalBm25FieldStats[]> = [];
-    const documentBytes = sharedBytes(new TextEncoder().encode(JSON.stringify([...documentsByDocumentId.values()])));
-    let byteLength = 0;
-    byteLength += documentBytes.byteLength;
-
+    const segmentStats = new Map<string, readonly CanonicalBm25FieldStats[]>();
+    const previous = this.residentBase(paths);
+    const pending = this.pendingPublication?.envelope === envelope ? this.pendingPublication.segments : undefined;
+    let byteLength = fs.statSync(path.join(paths.snapshotsDir, envelope.snapshotId)).size;
     for (const partition of envelope.manifest.partitions) {
       const segmentPath = safeSegmentPath(paths.segmentsDir, partition.segmentHash);
-      const bytes = fs.readFileSync(segmentPath);
+      const known = pending?.get(partition.segmentHash) ?? previous?.segmentBytes.get(partition.segmentHash);
+      const bytes = readSegment(segmentPath, known);
       const actualHash = sha256(bytes);
       if (actualHash !== partition.segmentHash) throw new Error(`segment hash mismatch for ${partition.segmentHash}`);
-      const decoded = decodeCanonicalSegment(bytes);
-      segmentStats.push(decoded.bm25 ?? []);
-      const shared = sharedBytes(bytes);
-      byteLength += shared.byteLength;
-      segmentBytes.set(partition.segmentHash, shared);
+      const hash = partition.segmentHash;
+      const cached = previous?.segmentStats.get(hash);
+      if (cached) segmentStats.set(hash, cached);
+      else {
+        const stats = canonicalSegmentSectionBytes(bytes, CANONICAL_SEGMENT_SECTION.bm25);
+        segmentStats.set(hash, stats ? decodeCanonicalBm25Section(stats) : []);
+      }
+      byteLength += bytes.byteLength;
+      segmentBytes.set(hash, bytes);
     }
-    const bm25Stats = verifyBm25StatsFromVerifiedSegments(envelope.manifest, segmentStats);
+    if (pending) this.pendingPublication = undefined;
+    const bm25Stats = verifyBm25StatsFromVerifiedSegments(envelope.manifest, segmentStats, previous);
+    if (
+      !envelope.bounds ||
+      envelope.bounds.checksum !== crypto.hash('sha256', JSON.stringify([envelope.snapshotId, envelope.bounds.entries]))
+    )
+      throw new Error('invalid snapshot BM25 bounds');
     const linkGraph = loadLinkGraphView(paths, envelope.linkGraphId);
     if (!linkGraph)
       throw new Error(`link graph sidecar is missing for snapshot ${envelope.snapshotId}: ${envelope.linkGraphId}`);
@@ -1810,7 +1911,8 @@ export class DaemonSnapshotStore implements SnapshotStore {
       view,
       linkGraph,
       documentsByDocumentId,
-      documentBytes,
+      kiwiLookup: envelope.kiwiWords ? kiwiLookup(envelope.kiwiWords) : undefined,
+      segmentStats,
       segmentBytes,
       bm25Stats,
       byteLength,
@@ -1856,7 +1958,11 @@ export class DaemonSnapshotStore implements SnapshotStore {
       snapshots
         .filter((snapshot) => snapshot.refCount === 0)
         .sort((left, right) => accessTime(left, this.vaultAccessMs) - accessTime(right, this.vaultAccessMs));
-    while ((snapshots.length > this.countCap || bytes > this.byteCap) && coldSnapshots().length > 0) {
+    while (
+      snapshots.length > 1 &&
+      (snapshots.length > this.countCap || bytes > this.byteCap) &&
+      coldSnapshots().length > 0
+    ) {
       const evict = coldSnapshots()[0];
       this.loaded.delete(loadedKey(evict.vaultKey, evict.snapshotId));
       bytes -= evict.byteLength;
@@ -2063,25 +2169,28 @@ export class DaemonSnapshotStore implements SnapshotStore {
     this.ensureDirs(paths);
     await this.markSweepSearchGc(paths);
     await this.markSweepVectorGc(paths);
-    await sweepStaleTmpDirAsync(paths.tmpDir);
+    await sweepStaleTmpDirAsync(paths.tmpDir, () => this.lifecycleStoreRefs.has(paths.storeId));
   }
 
   private async markSweepSearchGc(paths: SearchStoreCachePaths): Promise<void> {
+    // Only potential deletions need a second, up-to-date root check.
+    const protectedFiles = await this.gcRootsAsync(paths);
     for (const file of await safeReadDirAsync(paths.retrievalsDir)) {
-      if (await this.retrievalSnapshotIsProtected(paths, file)) continue;
+      if (protectedFiles.retrievalSnapshotIds.has(file) || (await this.retrievalSnapshotIsProtected(paths, file)))
+        continue;
       await this.unlinkSearchGcCandidate(path.join(paths.retrievalsDir, file), { force: true });
     }
     for (const file of await safeReadDirAsync(paths.snapshotsDir)) {
-      if (await this.snapshotIsProtectedForGc(paths, file)) continue;
+      if (protectedFiles.snapshotIds.has(file) || (await this.snapshotIsProtectedForGc(paths, file))) continue;
       await this.unlinkSearchGcCandidate(path.join(paths.snapshotsDir, file), { force: true });
     }
     for (const file of await safeReadDirAsync(paths.segmentsDir)) {
-      if (await this.segmentIsProtectedForGc(paths, file)) continue;
+      if (protectedFiles.segmentHashes.has(file) || (await this.segmentIsProtectedForGc(paths, file))) continue;
       await this.unlinkSearchGcCandidate(path.join(paths.segmentsDir, file), { force: true });
     }
     for (const file of await safeReadDirAsync(paths.linkGraphsDir)) {
       if (!isValidSnapshotId(file)) continue;
-      if (await this.linkGraphIsProtectedForGc(paths, file)) continue;
+      if (protectedFiles.linkGraphIds.has(file) || (await this.linkGraphIsProtectedForGc(paths, file))) continue;
       await this.unlinkSearchGcCandidate(path.join(paths.linkGraphsDir, file), { force: true });
     }
   }
@@ -2264,12 +2373,18 @@ export class DaemonSnapshotStore implements SnapshotStore {
       if (envelope.baseReuseImplementationIdentity !== runningBaseReuseIdentity) {
         return { ok: false, reason: 'base-reuse implementation identity mismatch' };
       }
-      validateReusableBaseEnvelope(paths, envelope, this.partitionBits);
+      const scanCache = this.scanCache(paths.vaultRoot);
+      const loaded = this.loaded.get(loadedKey(paths.storeId, snapshotId));
+      const verified =
+        loaded?.envelope === envelope ? { bytes: loaded.segmentBytes, stats: loaded.segmentStats } : undefined;
+      validateReusableBaseEnvelope(paths, envelope, this.partitionBits, scanCache, verified?.bytes);
       return {
         ok: true,
         base: {
           envelope,
           segmentsDir: paths.segmentsDir,
+          scanCache,
+          verified,
           baseReuseImplementationIdentity: envelope.baseReuseImplementationIdentity,
         },
       };
@@ -2302,12 +2417,20 @@ export class DaemonSnapshotStore implements SnapshotStore {
     const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
     if (!isSnapshotEnvelope(parsed)) return undefined;
     if (snapshotIdFromManifest(parsed.manifest) !== snapshotId || parsed.snapshotId !== snapshotId) return undefined;
-    this.verifiedEnvelopes.set(file, { mtimeMs, size, envelope: parsed });
+    this.rememberEnvelope(file, { mtimeMs, size }, parsed);
+    return parsed;
+  }
+
+  private rememberEnvelope(
+    file: string,
+    { mtimeMs, size }: Pick<fs.Stats, 'mtimeMs' | 'size'>,
+    envelope: SnapshotEnvelope,
+  ) {
+    this.verifiedEnvelopes.set(file, { mtimeMs, size, envelope });
     for (const oldest of this.verifiedEnvelopes.keys()) {
       if (this.verifiedEnvelopes.size <= VERIFIED_ENVELOPE_LIMIT) break;
       this.verifiedEnvelopes.delete(oldest);
     }
-    return parsed;
   }
 
   private async readSnapshotEnvelopeAsync(
@@ -2316,9 +2439,13 @@ export class DaemonSnapshotStore implements SnapshotStore {
   ): Promise<SnapshotEnvelope | undefined> {
     if (!isValidSnapshotId(snapshotId)) return undefined;
     try {
-      const parsed = JSON.parse(
-        await fs.promises.readFile(path.join(paths.snapshotsDir, snapshotId), 'utf8'),
-      ) as unknown;
+      const file = path.join(paths.snapshotsDir, snapshotId);
+      const cached = this.verifiedEnvelopes.get(file);
+      if (cached) {
+        const stat = await fs.promises.stat(file);
+        if (cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached.envelope;
+      }
+      const parsed = JSON.parse(await fs.promises.readFile(file, 'utf8')) as unknown;
       if (!isSnapshotEnvelope(parsed)) return undefined;
       const actual = snapshotIdFromManifest(parsed.manifest);
       if (actual !== parsed.snapshotId || parsed.snapshotId !== snapshotId) return undefined;
@@ -2365,10 +2492,15 @@ export class DaemonSnapshotStore implements SnapshotStore {
     return delta !== undefined && delta.changedCount === 0;
   }
 
-  private snapshotContentDelta(paths: SearchStoreCachePaths, snapshotId: string): SnapshotContentDelta | undefined {
+  private snapshotContentDelta(
+    paths: SearchStoreCachePaths,
+    snapshotId: string,
+    verifyContent = false,
+  ): SnapshotContentDelta | undefined {
     const envelope = this.readSnapshotEnvelope(paths, snapshotId);
     if (!envelope) return undefined;
-    const current = currentContentHashes(paths.vaultRoot);
+    const scan = scanBuildDocuments(paths.vaultRoot, this.scanCache(paths.vaultRoot), verifyContent);
+    const current = new Map(scan.documents.map((doc) => [doc.path, doc.contentHash]));
     const previous = new Map(envelope.documents.map((document) => [document.path, document.contentHash]));
     const added: string[] = [];
     const modified: string[] = [];
@@ -2462,7 +2594,41 @@ export class DaemonSnapshotStore implements SnapshotStore {
       buildSnapshot: async (input) => {
         throwIfAborted(input.signal);
         const context = publisherLaneSnapshotContext(input.intent.requestContext, input.deadline, input.cancellationId);
+        if (input.renew) {
+          const reports = input.intents.map(
+            (intent) =>
+              publisherLaneSnapshotContext(intent.requestContext, input.deadline, input.cancellationId).progress,
+          );
+          const duration = input.deadline - Date.now();
+          context.progress = (update) => {
+            input.renew?.();
+            context.deadline = Date.now() + duration;
+            for (const report of reports) report?.(update);
+          };
+        }
         const options = this.publisherLaneSnapshotOptions(paths, input.intent, input.head);
+        // A save and an explicit refresh can queue the same edit. Advance the
+        // journal boundary without re-encoding the edition that just won.
+        const base = options.base?.envelope;
+        if (
+          !this.denseEnabled &&
+          base &&
+          input.head &&
+          input.head.dense.state === 'unavailable' &&
+          this.snapshotIsFresh(paths, base.snapshotId)
+        ) {
+          await this.ensureLoaded(paths, base.snapshotId, { touchCache: false });
+          return {
+            kind: 'candidate',
+            candidate: this.editionCandidateForSnapshot({
+              paths,
+              envelope: base,
+              dense: input.head.dense,
+              scanBoundary: input.intent.scanBoundary,
+              head: input.head,
+            }),
+          };
+        }
         const built = await this.buildSnapshotWithIncrementalFallback(paths, context, options);
         throwIfAborted(input.signal);
         const envelope = snapshotEnvelope(built, this.baseReuseImplementationIdentity.identity);
@@ -2496,6 +2662,12 @@ export class DaemonSnapshotStore implements SnapshotStore {
               scanBoundary: input.intent.scanBoundary,
               head: input.head,
             }),
+            afterCommit: async () => {
+              for (const file of built.checkpoints ?? []) {
+                if (path.dirname(file) === paths.tmpDir && /^[a-f0-9]{64}\.parse$/u.test(path.basename(file)))
+                  await rmBestEffort(file, { force: true });
+              }
+            },
             cleanup: () => {
               reservation.release();
             },
@@ -3044,6 +3216,7 @@ function snapshotEnvelope(built: BuiltSnapshot, baseReuseImplementationIdentity?
     linkGraphId: built.linkGraphId,
     ...(baseReuseImplementationIdentity ? { baseReuseImplementationIdentity } : {}),
     manifest: built.manifest,
+    kiwiWords: built.kiwiWords,
     canonicalManifestSha256: built.canonicalManifestSha256,
     documents: built.documents,
     diagnostics: built.diagnostics,
@@ -3119,7 +3292,9 @@ function mergeEmbeddingDocuments(
 }
 
 function denseTextForDocument(document: PersistedDocumentRecord): string {
-  const snippets = document.snippetCorpus.lines.map((line) => line.text).join('\n');
+  const snippets = unpackSnippets(document.snippetCorpus)
+    .lines.map((line) => line.text)
+    .join('\n');
   const tags = document.tags.length > 0 ? `\n${document.tags.join(' ')}` : '';
   return `${document.title}\n${document.path}\n${snippets}${tags}`.trim();
 }
@@ -3328,6 +3503,7 @@ function sharedBytes(bytes: Uint8Array): Uint8Array {
   return view;
 }
 
+const EMPTY_DOCUMENTS = sharedHandle(sharedBytes(Buffer.from('[]')));
 function sharedHandle(bytes: Uint8Array): SharedBytesHandle {
   if (!(bytes.buffer instanceof SharedArrayBuffer)) throw new Error('snapshot bytes are not shared');
   return {
@@ -3339,7 +3515,8 @@ function sharedHandle(bytes: Uint8Array): SharedBytesHandle {
 
 function verifyBm25StatsFromVerifiedSegments(
   manifest: SnapshotEnvelope['manifest'],
-  segmentStats: readonly (readonly CanonicalBm25FieldStats[])[],
+  segmentStats: ReadonlyMap<string, readonly CanonicalBm25FieldStats[]>,
+  previous?: LoadedSnapshot,
 ): PositionalBm25GlobalStats {
   const persistedStats = {
     bm25StatsSchemaId: manifest.bm25StatsSchemaId,
@@ -3350,7 +3527,14 @@ function verifyBm25StatsFromVerifiedSegments(
   if (persistedHash !== manifest.bm25GlobalStatsHash) {
     throw new Error('BM25 global stats hash mismatch in snapshot manifest');
   }
-  const recomputed = reduceCanonicalBm25GlobalStats(segmentStats, SEARCH_TOKEN_CHANNELS);
+  const recomputed = previous
+    ? updateCanonicalBm25GlobalStats(
+        previous.envelope.manifest,
+        previous.segmentStats,
+        segmentStats,
+        SEARCH_TOKEN_CHANNELS,
+      )
+    : reduceCanonicalBm25GlobalStats([...segmentStats.values()], SEARCH_TOKEN_CHANNELS);
   if (recomputed.bm25GlobalStatsHash !== manifest.bm25GlobalStatsHash) {
     throw new Error('BM25 global stats mismatch between manifest and verified segment bytes');
   }
@@ -3525,17 +3709,19 @@ async function isDirectoryPathAsync(filePath: string): Promise<boolean> {
   }
 }
 
-async function sweepStaleTmpDirAsync(dirPath: string, nowMs = Date.now()): Promise<void> {
+async function sweepStaleTmpDirAsync(dirPath: string, building: () => boolean, nowMs = Date.now()): Promise<void> {
   for (const file of await safeReadDirAsync(dirPath)) {
+    const checkpoint = /^[a-f0-9]{64}\.parse$/u.test(file);
     const filePath = path.join(dirPath, file);
-    if (!(await isStaleTmpPathAsync(filePath, nowMs))) continue;
+    const age = checkpoint ? 24 * 60 * 60 * 1000 : TMP_STALE_MS;
+    if (!(await isStaleTmpPathAsync(filePath, nowMs, age)) || (checkpoint && building())) continue;
     await fs.promises.rm(filePath, { recursive: true, force: true });
   }
 }
 
-async function isStaleTmpPathAsync(filePath: string, nowMs: number): Promise<boolean> {
+async function isStaleTmpPathAsync(filePath: string, nowMs: number, age = TMP_STALE_MS): Promise<boolean> {
   try {
-    return nowMs - (await fs.promises.stat(filePath)).mtimeMs >= TMP_STALE_MS;
+    return nowMs - (await fs.promises.stat(filePath)).mtimeMs >= age;
   } catch {
     return false;
   }
@@ -3571,15 +3757,6 @@ async function retainedSnapshotFilesAsync(dirPath: string, count: number): Promi
     .sort((left, right) => right.mtimeMs - left.mtimeMs || compareCodePoint(right.name, left.name))
     .slice(0, count)
     .map((entry) => entry.name);
-}
-
-function currentContentHashes(vaultRoot: string): Map<string, string> {
-  const hashes = new Map<string, string>();
-  for (const abs of walkFiles(vaultRoot, vaultRoot, { includeHidden: false, all: false })) {
-    const rel = vaultRelative(vaultRoot, abs);
-    hashes.set(rel, sha256(fs.readFileSync(abs)));
-  }
-  return hashes;
 }
 
 function lexicalEditionFromPublisherResult(result: VaultPublisherIntentResult): EditionRecord {
@@ -3636,8 +3813,10 @@ function validateReusableBaseEnvelope(
   paths: SearchStoreCachePaths,
   envelope: SnapshotEnvelope,
   partitionBits: number,
+  scanCache: BuildScanCache,
+  verified?: ReadonlyMap<string, Uint8Array>,
 ): void {
-  if (envelope.snapshotId !== snapshotIdFromManifest(envelope.manifest)) {
+  if (!verified && envelope.snapshotId !== snapshotIdFromManifest(envelope.manifest)) {
     throw new Error('snapshotId does not match manifest');
   }
   if (envelope.canonicalManifestSha256 !== envelope.snapshotId) {
@@ -3653,12 +3832,14 @@ function validateReusableBaseEnvelope(
     throw new Error('base link sidecar is missing');
   }
 
+  if (envelope.kiwiWords) kiwiLookup(envelope.kiwiWords);
+  for (const doc of envelope.documents) verifySnippets(doc.snippetCorpus);
   const persistedDocuments = persistedDocumentsByDocumentId(envelope.documents, partitionBits);
-  const decodedDocuments = decodedCanonicalDocumentsByDocumentId(paths, envelope, partitionBits);
+  const decodedDocuments = decodedCanonicalDocumentsByDocumentId(paths, envelope, partitionBits, verified);
   if (decodedDocuments.size !== persistedDocuments.size) {
     throw new Error('base persisted/canonical document count mismatch');
   }
-  const currentDocuments = currentScanDocumentsByDocumentId(paths.vaultRoot, partitionBits);
+  const currentDocuments = currentScanDocumentsByDocumentId(paths.vaultRoot, partitionBits, scanCache);
   const liveRecords = [...decodedDocuments.values()]
     .sort((left, right) => compareCodePoint(left.documentId, right.documentId))
     .map((canonicalDocument) => {
@@ -3718,18 +3899,18 @@ function decodedCanonicalDocumentsByDocumentId(
   paths: SearchStoreCachePaths,
   envelope: SnapshotEnvelope,
   partitionBits: number,
+  known?: ReadonlyMap<string, Uint8Array>,
 ): Map<string, CanonicalDocumentRecord> {
   const byDocumentId = new Map<string, CanonicalDocumentRecord>();
   for (const partition of envelope.manifest.partitions) {
     const segmentPath = safeSegmentPath(paths.segmentsDir, partition.segmentHash);
     if (!fs.existsSync(segmentPath)) throw new Error(`base segment ${partition.segmentHash} is missing`);
-    const bytes = fs.readFileSync(segmentPath);
+    const bytes = readSegment(segmentPath, known?.get(partition.segmentHash));
     if (bytes.length !== partition.byteLength)
       throw new Error(`base segment ${partition.segmentHash} byte length mismatch`);
     const actualHash = sha256(bytes);
     if (actualHash !== partition.segmentHash) throw new Error(`base segment ${partition.segmentHash} hash mismatch`);
-    const decoded = decodeCanonicalSegment(bytes);
-    const documents = decoded.documents ?? [];
+    const documents = decodeSegmentDocuments(bytes);
     const documentIds = documents.map((document) => document.documentId);
     if (documentIds.length !== partition.documentCount) {
       throw new Error(`base partition ${partition.partitionId} document count mismatch`);
@@ -3756,6 +3937,7 @@ function decodedCanonicalDocumentsByDocumentId(
 function currentScanDocumentsByDocumentId(
   vaultRoot: string,
   partitionBits: number,
+  scanCache: BuildScanCache,
 ): Map<
   string,
   {
@@ -3765,7 +3947,7 @@ function currentScanDocumentsByDocumentId(
   }
 > {
   const byDocumentId = new Map<string, { path: string; contentHash: string; partitionId: number }>();
-  for (const record of scanBuildDocuments(vaultRoot).documents) {
+  for (const record of scanBuildDocuments(vaultRoot, scanCache).documents) {
     const normalizedPath = normalizeVaultRelativePathForSnapshot(record.path);
     const documentId = sha256(utf8ForSnapshot(normalizedPath));
     if (byDocumentId.has(documentId)) throw new Error(`duplicate current documentId ${documentId}`);

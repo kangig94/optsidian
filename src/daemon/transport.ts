@@ -3,6 +3,11 @@ import net from 'node:net';
 import { FrameDecoder, encodeFrame, rpcError, type DaemonRequestBase, type SearchDaemonRpcError } from './protocol.js';
 import { logSearchDaemonProcessError } from './supervise.js';
 
+const progressWriters = new WeakMap<object, () => void>();
+export function reportRpcProgress(request: RpcRequestLike) {
+  progressWriters.get(request)?.();
+}
+
 export type RpcRequestLike = DaemonRequestBase<string, unknown>;
 
 export type RpcResponseLike<Result = unknown> =
@@ -81,6 +86,10 @@ export async function connectRpc<Request extends RpcRequestLike = RpcRequestLike
     try {
       for (const message of decoder.push(bufferChunk(chunk))) {
         const response = message as RpcResponseLike;
+        if ('progress' in response && response.progress === true) {
+          pending.get(response.requestId)?.timeout?.refresh();
+          continue;
+        }
         settlePending(response.requestId, (waiter) => {
           if (response.ok) waiter.resolve(response.result);
           else waiter.reject(rpcResponseError(response.error.code, response.error.message, response.error.details));
@@ -211,6 +220,14 @@ export async function createRpcServer<
           return;
         }
         const request = message as Request;
+        if (request.renewOnProgress === true && (request.method === 'Rebuild' || request.method === 'Refresh')) {
+          const duration = request.deadline - Date.now();
+          progressWriters.set(request, () => {
+            if (socket.destroyed || Date.now() >= request.deadline) return;
+            request.deadline = Date.now() + duration;
+            socket.write(encodeFrame({ requestId: request.requestId, progress: true }));
+          });
+        }
         activeRequestsBySocket.get(socket)?.add(request.requestId);
         const activeRequest = Promise.resolve()
           .then(() => options.handleRequest(request))
@@ -234,6 +251,7 @@ export async function createRpcServer<
             socket.destroy();
           })
           .finally(() => {
+            progressWriters.delete(request);
             activeRequestsBySocket.get(socket)?.delete(request.requestId);
             activeRequestPromises.delete(activeRequest);
           });

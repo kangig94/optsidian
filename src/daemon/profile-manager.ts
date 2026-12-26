@@ -225,19 +225,24 @@ export class ProfileRuntime {
         embedding: embedScheduler,
         profileHash,
       }),
-      snapshotBuilder: (input) =>
-        pools.throughputAnalyzer.buildSnapshot(
+      snapshotBuilder: (input) => {
+        const fallbackDeadline = Date.now() + SEARCH_DAEMON_DEFAULT_MUTATION_DEADLINE_MS;
+        return pools.throughputAnalyzer.buildSnapshot(
           input.vaultRoot,
           input.partitionBits,
           {
-            deadline: input.deadline ?? Date.now() + SEARCH_DAEMON_DEFAULT_MUTATION_DEADLINE_MS,
+            get deadline() {
+              return input.deadline ?? fallbackDeadline;
+            },
             cancellationId: input.cancellationId ?? `${input.vaultRoot}:snapshot-build`,
             vault: input.vaultRoot,
             onProgress: input.progress,
           },
           input.searchSettings,
           input.base,
-        ),
+          input.checkpoint,
+        );
+      },
     });
     const searchStore = new DaemonSearchStoreService(
       snapshotStore,
@@ -285,6 +290,13 @@ export class ProfileRuntime {
     if (this.saveWatcherFallbackPollMs !== undefined) options.fallbackPollMs = this.saveWatcherFallbackPollMs;
     const watcher = this.startSaveWatcher(options);
     this.saveWatchers.set(canonicalVaultRoot, watcher);
+    // Start one model while the vault is active so the first save need not load Kiwi.
+    if (
+      this.profile.workers.index === 1 &&
+      (this.profile.analyzer.extraLangs.includes('ko') || this.profile.analyzer.mode === 'kiwi')
+    ) {
+      void this.pools.throughputAnalyzer.warmup(1).catch(() => undefined);
+    }
   }
 
   stopSaveWatcherForVault(vaultRoot: string): void {

@@ -136,6 +136,7 @@ const COMMAND_HELP: Record<ImplementedCommand, CommandHelp> = {
     summary: 'Manage the ranked search cache',
     usage: [
       'optsidian index [status] [format=text|json]',
+      'optsidian index stop [format=text|json]',
       'optsidian index rebuild [--no-progress] [format=text|json]',
       'optsidian index refresh [--no-progress] [format=text|json]',
       'optsidian index warm [--no-progress] [format=text|json]',

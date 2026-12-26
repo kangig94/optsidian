@@ -206,8 +206,7 @@ local probe that produced the table above was kept outside the repo under
 `/home/kang/documents/search_eval_sources/probe/`.
 
 `search:eval` runs in warm mode by default: it executes one unmeasured search before scoring so the
-daemon can load the vault and pin a snapshot. A cold `Search` only blocks on one search-execution
-worker preloading the snapshot; additional search workers hydrate the snapshot on demand. Use
+daemon can load the vault and pin a snapshot. Use
 `--no-warmup` only when explicitly measuring cold-start behavior.
 
 Index lifecycle requests use a work-sized deadline rather than a fixed short budget. When the
@@ -218,6 +217,8 @@ and uses:
 ```text
 deadline = 60 seconds + 750 milliseconds * markdown_note_count + 5 seconds * markdown_MiB
 ```
+
+Default rebuild and refresh requests renew the deadline as work progresses. An explicit deadline stays fixed.
 
 Warm search latency targets still apply to searches against an already loaded snapshot. The longer
 lifecycle deadline exists so large vault load/build/preload work can finish instead of failing at a
@@ -310,17 +311,15 @@ focused daemon stress tests. Query and index analyzer worker pools default to 1;
 unless specifically testing analyzer pool behavior with `OPTSIDIAN_SEARCH_QUERY_WORKERS` or
 `OPTSIDIAN_SEARCH_INDEX_WORKERS`.
 
-Daemon startup is lazy. The daemon becomes ready after one search-execution worker is ready; latency
-analyzer workers warm on the first query analysis request, and throughput analyzer workers warm only
-for snapshot build/rebuild work. This keeps a status-only cold daemon light and avoids loading the
-Kiwi model twice for search-only use.
+Daemon startup is lazy. A status request needs one ready search-execution worker. For Korean
+profiles, the daemon can answer known words from the pinned Kiwi vocabulary. A missing word loads
+the query analyzer. With one Korean index worker, registering a vault watcher also warms that worker
+in the background for the next edit. Both analyzer pools can therefore hold a model during search.
+Idle lazy analyzer workers release their WASM heaps after 30 seconds and restart on demand.
 
-Cold query `Search` / `Explain` requests load the active snapshot, warm the query analyzer, and block
-on one search-execution worker preloading that snapshot before running the query. The analyzer warmup
-overlaps snapshot load/preload work. Cold metadata-only searches, such as tag-only searches, skip
-positional snapshot preload and hydrate only document metadata in the search worker. Explicit
-lifecycle warmup commands such as `index warm`, `index rebuild`, `index refresh`, and `compact` still
-preload all search-execution workers for the active snapshot.
+A cold lexical search opens and verifies the pinned snapshot. The query scheduler dispatches
+matching shards to ready search workers. Tag-only searches use the pinned metadata directly.
+Explicit rebuild and refresh commands preload the search workers after publication.
 
 Cold-start reference measurements from the 2026-06-24 lazy-startup run:
 

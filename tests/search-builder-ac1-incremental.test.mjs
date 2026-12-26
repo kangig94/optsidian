@@ -1,3 +1,4 @@
+import { storeSegment, snippets as unpackSnippets } from '../src/daemon/search-store/storage-codec.ts';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -186,7 +187,7 @@ function baseFromBuilt(built, segmentsDir) {
   const baseReuseImplementationIdentity = 'test-ac1';
   fs.mkdirSync(segmentsDir, { recursive: true });
   for (const segment of built.segments) {
-    fs.writeFileSync(path.join(segmentsDir, segment.hash), segment.bytes);
+    fs.writeFileSync(path.join(segmentsDir, segment.hash), storeSegment(segment.bytes));
   }
   return {
     envelope: {
@@ -199,7 +200,9 @@ function baseFromBuilt(built, segmentsDir) {
 }
 
 function denseTextForDocument(document) {
-  const snippets = document.snippetCorpus.lines.map((line) => line.text).join('\n');
+  const snippets = unpackSnippets(document.snippetCorpus)
+    .lines.map((line) => line.text)
+    .join('\n');
   const tags = document.tags.length > 0 ? `\n${document.tags.join(' ')}` : '';
   return `${document.title}\n${document.path}\n${snippets}${tags}`.trim();
 }

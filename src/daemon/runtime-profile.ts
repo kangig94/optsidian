@@ -122,7 +122,7 @@ export function effectiveSearchRuntimeProfile(
         settings.search?.executionWorkers ??
         defaultSearchExecutionWorkerCount(),
       analyzerMicrobatch: positiveIntEnv(env, 'OPTSIDIAN_SEARCH_ANALYZER_MICROBATCH') ?? 16,
-      indexMicrobatch: positiveIntEnv(env, 'OPTSIDIAN_SEARCH_INDEX_MICROBATCH') ?? 128,
+      indexMicrobatch: positiveIntEnv(env, 'OPTSIDIAN_SEARCH_INDEX_MICROBATCH') ?? 8,
     },
     cache: {
       queryAnalysisEntries:

@@ -249,11 +249,14 @@ The underlying daemon `Retrieve` payload supports `origin=text`, `origin=note`, 
 
 ```bash
 optsidian index status
+optsidian index stop
 optsidian index rebuild
 optsidian index refresh
 optsidian index warm
 optsidian index clear
 ```
+
+`index stop` drains and stops the shared search daemon for all vaults. The next request starts it again. During indexing, searches can use the previous snapshot and return a warning. A rebuild or refresh with the default timeout extends its deadline as batches complete. Restarting an interrupted full build with the same bundle reuses verified parse batches when paths, contents, analyzer and index settings still match. Source-mode launches skip checkpoints. A successful publication removes its batches. Unused checkpoints contain parsed note data and become eligible for cache cleanup after 24 hours.
 
 `index warm` loads or refreshes daemon snapshots for discovered vaults. It reads Obsidian's vault registry from `OBSIDIAN_CONFIG` when set, otherwise from the standard Obsidian config locations such as `$XDG_CONFIG_HOME/obsidian/obsidian.json`, `~/.config/obsidian/obsidian.json`, Flatpak's Obsidian config path, macOS Application Support, or `%APPDATA%\obsidian\obsidian.json`. `vault-path=<path>` limits warmup to one vault.
 

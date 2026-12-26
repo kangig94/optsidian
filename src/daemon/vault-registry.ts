@@ -26,6 +26,11 @@ export class VaultRegistry {
     return [...this.vaults.values()].sort((left, right) => left.vault.localeCompare(right.vault));
   }
 
+  completeQuery(start: VaultRecord, snapshotId: string | undefined) {
+    if (start.state === 'updating' || start.state === 'loading' || this.vaults.get(start.vault) !== start) return;
+    this.transition(start.vault, 'ready', { snapshotId });
+  }
+
   transition(vault: string, state: VaultState, patch: Partial<Omit<VaultRecord, 'vault' | 'state'>> = {}): VaultRecord {
     const current = this.get(vault);
     const next: VaultRecord = {

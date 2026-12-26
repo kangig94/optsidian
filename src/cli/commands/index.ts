@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { getValue, hasFlag, parsePositiveInt, type ParsedArgs } from '../args.js';
 import { parseFormat, renderIndexResult } from '../render.js';
-import { createSearchDaemonClient, type SearchDaemonClient } from '../../daemon/client.js';
+import { stopSearchDaemon, createSearchDaemonClient, type SearchDaemonClient } from '../../daemon/client.js';
 import { discoverObsidianVaultRoots, resolveVaultPathInput } from '../../native/obsidian.js';
 import { UsageError } from '../../errors.js';
 import type { SearchIndexWarmResult, SearchIndexWarmVaultResult } from '../../core/types.js';
@@ -14,6 +14,14 @@ export async function runIndex(args: ParsedArgs, vaultRoot?: string): Promise<vo
   const progress = { enabled: shouldRenderProgress(args, format) };
   const client = createSearchDaemonClient();
   switch (action) {
+    case 'stop':
+      await stopSearchDaemon();
+      process.stdout.write(
+        format === 'json'
+          ? JSON.stringify({ ok: true, command: 'index', action: 'stop' }) + '\n'
+          : 'Search daemon stopped.\n',
+      );
+      return;
     case 'status':
       process.stdout.write(renderIndexResult(await client.status(), format));
       return;
@@ -58,7 +66,7 @@ export async function runIndex(args: ParsedArgs, vaultRoot?: string): Promise<vo
       return;
     }
     default:
-      throw new UsageError('index action must be status, rebuild, refresh, warm, clear, or prune');
+      throw new UsageError('index action must be status, stop, rebuild, refresh, warm, clear, or prune');
   }
 }
 

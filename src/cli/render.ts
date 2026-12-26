@@ -90,6 +90,7 @@ export function renderSimilarity(result: SimilarityResult, format: OutputFormat)
   if (result.status === 'index-not-ready') {
     return `${[`Similarity index not ready${result.reason ? `: ${result.reason}` : ''}.`, ...dense].join('\n')}\n`;
   }
+  dense.push(...(result.warnings ?? []).map((warning) => 'warning: ' + warning));
   if (result.results.length === 0) {
     return `${dense.length > 0 ? `${dense.join('\n')}\n` : ''}No similar notes found.\n`;
   }

@@ -1,3 +1,4 @@
+import { storeSegment } from '../src/daemon/search-store/storage-codec.ts';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -271,7 +272,7 @@ test('AC2 reduceBuildSegment base variant rejects unusable base contributions', 
   const [[partitionId, [retained]]] = fixtureContributions();
   const folded = foldSegment(partitionId, [retained]);
   const segmentsDir = tempRoot();
-  fs.writeFileSync(path.join(segmentsDir, folded.hash), Buffer.from(folded.bytes));
+  fs.writeFileSync(path.join(segmentsDir, folded.hash), storeSegment(folded.bytes));
 
   const retainedOnly = reduceBuildSegment({
     mode: 'base',
@@ -285,7 +286,7 @@ test('AC2 reduceBuildSegment base variant rejects unusable base contributions', 
   });
   assert.equal(Buffer.compare(Buffer.from(retainedOnly.bytes), Buffer.from(folded.bytes)), 0);
 
-  fs.writeFileSync(path.join(segmentsDir, folded.hash), Buffer.from('corrupt'));
+  fs.writeFileSync(path.join(segmentsDir, folded.hash), storeSegment(Buffer.from('corrupt')));
   assert.throws(
     () =>
       reduceBuildSegment({
@@ -301,7 +302,7 @@ test('AC2 reduceBuildSegment base variant rejects unusable base contributions', 
     /hash mismatch/u,
   );
 
-  fs.writeFileSync(path.join(segmentsDir, folded.hash), Buffer.from(folded.bytes));
+  fs.writeFileSync(path.join(segmentsDir, folded.hash), storeSegment(folded.bytes));
   assert.throws(
     () =>
       reduceBuildSegment({
@@ -322,7 +323,7 @@ test('AC2 reduceBuildSegment rejects mixed full and base payloads', () => {
   const [[partitionId, [retained]]] = fixtureContributions();
   const folded = foldSegment(partitionId, [retained]);
   const segmentsDir = tempRoot();
-  fs.writeFileSync(path.join(segmentsDir, folded.hash), Buffer.from(folded.bytes));
+  fs.writeFileSync(path.join(segmentsDir, folded.hash), storeSegment(folded.bytes));
 
   assert.throws(
     () =>

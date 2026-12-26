@@ -196,6 +196,7 @@ async function dispatch(
       async (leased) => ({
         analyzerIdentity: leased.identity,
         tokens: await leased.tokenizeBatch(input.texts),
+        ...(leased.observedKiwiWords ? { kiwiWords: [...leased.observedKiwiWords] } : {}),
       }),
       undefined,
       { wait: true, installIfMissing: true },
