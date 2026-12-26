@@ -1,3 +1,5 @@
+import { STALE_WARNING } from './search-store/service.js';
+import { reportRpcProgress } from './transport.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -433,7 +435,9 @@ class SearchDaemon {
       this.activeCancellationIds.set(request.requestId, this.requestCancellationId(request));
       return await this.scheduler.run(
         {
-          deadline: request.deadline,
+          get deadline() {
+            return request.deadline;
+          },
           cancellationId: this.requestCancellationId(request),
           snapshotId:
             isRecord(request.payload) && typeof request.payload.snapshotId === 'string'
@@ -511,9 +515,10 @@ class SearchDaemon {
         return this.profiles.withRuntimeFor(
           request.payload,
           async (runtime) => {
+            const start = runtime.vaults.get(request.payload.vault);
             const result = await runtime.searchStore.search(request.payload, this.requestContext(request));
             if (result.status === undefined || result.status === 'ready') {
-              runtime.vaults.transition(request.payload.vault, 'ready', { snapshotId: result.snapshotId });
+              if (!result.warnings?.includes(STALE_WARNING)) runtime.vaults.completeQuery(start, result.snapshotId);
               runtime.startSaveWatcherForVault(request.payload.vault);
             }
             return result;
@@ -525,9 +530,10 @@ class SearchDaemon {
         return this.profiles.withRuntimeFor(
           request.payload,
           async (runtime) => {
+            const start = runtime.vaults.get(request.payload.vault);
             const result = await runtime.searchStore.retrieve(request.payload, this.requestContext(request));
             if (result.status === 'ready') {
-              runtime.vaults.transition(request.payload.vault, 'ready', { snapshotId: result.snapshotId });
+              if (!result.warnings?.includes(STALE_WARNING)) runtime.vaults.completeQuery(start, result.snapshotId);
               runtime.startSaveWatcherForVault(request.payload.vault);
             }
             return result;
@@ -571,6 +577,7 @@ class SearchDaemon {
               runtime.startSaveWatcherForVault(readyVaultRoot);
               return attachBuildTiming(result, progress.summary());
             } catch (error) {
+              progress.summary();
               runtime.vaults.transition(request.payload.vault, 'unloaded', { error: errorMessage(error) });
               runtime.stopSaveWatcherForVault(request.payload.vault);
               throw error;
@@ -654,6 +661,7 @@ class SearchDaemon {
       runtime.startSaveWatcherForVault(vault);
       return attachBuildTiming(result, progress.summary());
     } catch (error) {
+      progress.summary();
       runtime.vaults.transition(vault, 'ready', { error: errorMessage(error) });
       throw error;
     }
@@ -925,10 +933,18 @@ class SearchDaemon {
     progress?: (progress: SearchIndexProgressUpdate) => void,
   ) {
     return {
-      deadline: request.deadline,
+      get deadline() {
+        return request.deadline;
+      },
+      renewOnProgress: request.renewOnProgress,
       cancellationId: this.requestCancellationId(request),
       requestId: request.requestId,
-      progress,
+      progress: progress
+        ? (update: SearchIndexProgressUpdate) => {
+            reportRpcProgress(request);
+            progress(update);
+          }
+        : undefined,
     };
   }
 
@@ -960,6 +976,7 @@ class SearchDaemon {
 
     return {
       report: (progress) => {
+        if (finalized) return;
         const nowMs = performance.now();
         if (progress.phase !== activePhase) {
           closeActivePhase(nowMs);
@@ -967,7 +984,6 @@ class SearchDaemon {
           activePhaseStartedMs = nowMs;
         }
         activePhaseTotal = Number.isFinite(progress.total) ? progress.total : undefined;
-        finalized = undefined;
 
         const updatedAt = this.bumpProgressPulse();
         runtime.vaults.transition(vault, state, {

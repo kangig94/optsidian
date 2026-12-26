@@ -9,7 +9,7 @@ import { ANALYZER_VERSION } from '../src/core/search/constants.ts';
 import { INDEX_BUILD_VERSION } from '../src/daemon/search-store/builder.ts';
 
 const repoRoot = process.cwd();
-const PINNED_INDEX_BUILD_VERSION = 'daemon-positional-build-v7';
+const PINNED_INDEX_BUILD_VERSION = 'daemon-positional-build-v8';
 const PINNED_ANALYZER_VERSION = 'router-intl-kiwi-link-render-v2';
 
 function tempRoot(prefix = 'optsidian-search-ac6-identity-') {

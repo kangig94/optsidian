@@ -1,3 +1,5 @@
+import type { PersistedDocumentRecord } from './types.js';
+import { snippets as unpackSnippets } from './storage-codec.js';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { UsageError } from '../../errors.js';
@@ -64,7 +66,10 @@ export type LoadVaultOptions = {
   warmupQueryAnalyzer?: boolean;
 };
 
+export const STALE_WARNING = 'Indexing in progress. Results use the previous snapshot and may be stale.';
+
 export type DaemonRequestContext = {
+  renewOnProgress?: boolean;
   deadline: number;
   cancellationId: string;
   requestId: string;
@@ -334,6 +339,7 @@ export class DaemonSearchStoreService {
         );
       }
       const resolved = originVector.resolved;
+      if (readContext.lexicalPin.stale) resolved.warnings.push(STALE_WARNING);
       let denseSearchResults: readonly DenseVectorSearchHit[] | undefined;
       if (denseComparable && resolved.queryVector && readContext.densePin) {
         const denseSearch = await this.searchAttachedDenseGeneration(
@@ -432,7 +438,9 @@ export class DaemonSearchStoreService {
   private async executeSearch(payload: SearchRequestPayload, context: DaemonRequestContext, explain: boolean) {
     const pin = await this.store.pin(payload.vault, payload.snapshotId, snapshotContext(context));
     try {
-      return await this.executeSearchWithPin(payload, context, explain, pin);
+      const result = await this.executeSearchWithPin(payload, context, explain, pin);
+      if (pin.stale) result.warnings = [...(result.warnings ?? []), STALE_WARNING];
+      return result;
     } finally {
       this.store.release(pin);
     }
@@ -456,7 +464,7 @@ export class DaemonSearchStoreService {
   ) {
     const search = normalizeSearchParams(payload);
     const pathFilter = search.path ? resolvePathFilter(payload.vault, search.path) : undefined;
-    const snapshot = this.store.snapshotHandleForPin(pin);
+    const snapshot = this.store.snapshotHandleForPin(pin, false);
     const documents = this.documentsForPin(pin);
     if (!search.query && !retrieval.queryVector) {
       return applySearchWarnings(
@@ -472,7 +480,9 @@ export class DaemonSearchStoreService {
       );
     }
     const rawQuery = search.query ? search.query : retrieval.sourcePath ? retrieval.sourcePath : '';
-    const analysisResult = rawQuery ? await this.queryAnalysis(rawQuery, search, payload.vault, context) : undefined;
+    const analysisResult = rawQuery
+      ? await this.queryAnalysis(rawQuery, search, payload.vault, context, this.store.kiwiLookupForPin?.(pin))
+      : undefined;
     if (!analysisResult)
       throw Object.assign(new Error('query analysis is required for retrieve search'), { code: 'INTERNAL' });
     return await this.queryScheduler.execute({
@@ -664,7 +674,7 @@ export class DaemonSearchStoreService {
     assertRemainingDeadline(context.deadline);
     const pin = await this.store.pin(vault, snapshotId, snapshotContext(context));
     try {
-      const snapshot = this.store.snapshotHandleForPin(pin);
+      const snapshot = this.store.snapshotHandleForPin(pin, false);
       await this.preloadSnapshotHandle(vault, snapshot, context, options);
     } finally {
       this.store.release(pin);
@@ -713,9 +723,10 @@ export class DaemonSearchStoreService {
     search: NormalizedSearchParams,
     vault: string,
     context: DaemonRequestContext,
+    lookup?: (word: string) => string[] | undefined,
   ): Promise<{ analysis: SearchTextAnalysis; analyzerIdentity: SearchAnalyzerIdentity }> {
     const baseAnalyzerIdentity = this.requireAnalyzerIdentity();
-    const inlineAnalyzer = createInlineQueryAnalyzer(baseAnalyzerIdentity, rawQuery);
+    let inlineAnalyzer = createInlineQueryAnalyzer(baseAnalyzerIdentity, rawQuery);
     const analyzerIdentity = inlineAnalyzer?.identity ?? baseAnalyzerIdentity;
     const cached = this.queryAnalysisCache.get({
       analyzerIdentity,
@@ -729,6 +740,7 @@ export class DaemonSearchStoreService {
     }
 
     assertRemainingDeadline(context.deadline);
+    if (!inlineAnalyzer && lookup) inlineAnalyzer = createInlineQueryAnalyzer(baseAnalyzerIdentity, rawQuery, lookup);
     if (inlineAnalyzer) {
       const analysis = await analyzeSearchQuery(rawQuery, inlineAnalyzer, { ngram: this.searchSettings.ngram });
       assertQueryAnalysisTermCount(analysis);
@@ -1037,9 +1049,11 @@ function denseTextForLiveDocument(document: {
   title: string;
   path: string;
   tags: readonly string[];
-  snippetCorpus: { lines: readonly { text: string }[] };
+  snippetCorpus: PersistedDocumentRecord['snippetCorpus'];
 }): string {
-  const snippets = document.snippetCorpus.lines.map((line) => line.text).join('\n');
+  const snippets = unpackSnippets(document.snippetCorpus)
+    .lines.map((line) => line.text)
+    .join('\n');
   const tags = document.tags.length > 0 ? `\n${document.tags.join(' ')}` : '';
   return `${document.title}\n${document.path}\n${snippets}${tags}`.trim();
 }
@@ -1080,7 +1094,10 @@ function assertQueryAnalysisTermCount(analysis: SearchTextAnalysis): void {
 
 function snapshotContext(context: DaemonRequestContext, embeddingLane?: EmbedSchedulerLane): SnapshotRequestContext {
   return {
-    deadline: context.deadline,
+    renewOnProgress: context.renewOnProgress,
+    get deadline() {
+      return context.deadline;
+    },
     cancellationId: context.cancellationId,
     progress: context.progress,
     ...(embeddingLane ? { embeddingLane } : {}),

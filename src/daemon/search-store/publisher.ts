@@ -100,6 +100,8 @@ export type VaultPublisherOptions = {
 };
 
 type PublisherIntentBase = {
+  renewOnProgress?: boolean;
+  effects?: VaultPublisherEffects;
   deadline?: number;
   cancellationId?: string;
   signal?: AbortSignal;
@@ -169,6 +171,7 @@ export type VaultPublisherIntent =
 type VaultPublisherBuildIntent = RebuildIntent | RefreshIntent | SaveIntent | DensePublicationIntent;
 
 export type VaultPublisherBuildInput<TIntent extends VaultPublisherBuildIntent = VaultPublisherBuildIntent> = {
+  renew?: () => void;
   intent: TIntent;
   intents: readonly TIntent[];
   head: EditionRecord | undefined;
@@ -184,6 +187,7 @@ export type VaultPublisherBuildOutput =
       kind: 'candidate';
       candidate: EditionCandidate;
       cleanup?: () => MaybePromise<void>;
+      afterCommit?: () => MaybePromise<void>;
     }
   | { kind: 'drop'; reason: string };
 
@@ -581,6 +585,11 @@ export class VaultPublisher {
     return this.frontierJournal.recordScanBoundary();
   }
 
+  private lexicalBuilds = 0;
+  get isIndexing(): boolean {
+    return this.lexicalBuilds > 0;
+  }
+
   enqueue(intent: VaultPublisherIntent): Promise<VaultPublisherIntentResult> {
     const deferred = createDeferred<VaultPublisherIntentResult>();
     const envelope: StructuralLaneEnvelope = { intent, deferred, settled: false };
@@ -595,6 +604,13 @@ export class VaultPublisher {
     if (intent.signal?.aborted) {
       this.dropStructuralEnvelope(envelope, abortReason(intent.signal) ?? new Error('Publisher intent was cancelled.'));
       return deferred.promise;
+    }
+    if (intent.kind === 'rebuild' || intent.kind === 'refresh' || intent.kind === 'save') {
+      this.lexicalBuilds++;
+      const release = () => {
+        this.lexicalBuilds--;
+      };
+      void deferred.promise.then(release, release);
     }
     this.structuralIntentQueue.push(envelope);
     this.structuralReconciler.enqueueIntent();
@@ -693,6 +709,7 @@ export class VaultPublisher {
             const next = folded.intents[index + 1];
             if (!next || next.settled || !isBuildIntent(next.intent)) break;
             if (buildLaneForIntent(next.intent) !== buildLaneForIntent(intent)) break;
+            if (Boolean(intent.renewOnProgress) !== Boolean(next.intent.renewOnProgress)) break;
             group.push(next);
             index += 1;
           }
@@ -839,6 +856,7 @@ export class VaultPublisher {
           continue;
         }
         const nextHead = committed.value.record;
+        if (output.afterCommit) await bestEffort(output.afterCommit);
         this.resolveCommittedEnvelopes(remaining, nextHead, committed.value);
         return nextHead;
       } finally {
@@ -974,11 +992,11 @@ export class VaultPublisher {
     | ((input: VaultPublisherBuildInput<VaultPublisherBuildIntent>) => MaybePromise<VaultPublisherBuildOutput>)
     | undefined {
     if (intent.kind === 'dense-publication') {
-      const buildDense = this.effects.buildDense;
+      const buildDense = intent.effects?.buildDense ?? this.effects.buildDense;
       if (!buildDense) return undefined;
       return (input) => buildDense(input as VaultPublisherBuildInput<DensePublicationIntent>);
     }
-    const buildSnapshot = this.effects.buildSnapshot;
+    const buildSnapshot = intent.effects?.buildSnapshot ?? this.effects.buildSnapshot;
     if (!buildSnapshot) return undefined;
     return (input) => buildSnapshot(input as VaultPublisherBuildInput<RebuildIntent | RefreshIntent | SaveIntent>);
   }
@@ -1035,6 +1053,7 @@ export class VaultPublisher {
         const fanIn = fanInAbortSignal([attemptSignal, timeoutController.signal, input.laneSignal]);
         fanInCleanup = fanIn.cleanup;
         const buildInput = {
+          ...(intents.every((intent) => intent.renewOnProgress) ? { renew: () => timeout.refresh() } : {}),
           intent: input.representative,
           intents,
           head: input.head,
@@ -1095,11 +1114,12 @@ export class VaultPublisher {
     reason: unknown,
     intents: readonly VaultPublisherIntent[],
   ): Promise<void> {
+    const effects = intents.at(-1)?.effects ?? this.effects;
     for (const cancellationId of cancellationIds) {
       const input: VaultPublisherCancellationInput = { cancellationId, reason, intents };
-      await bestEffort(() => this.effects.cancelSnapshotEffects?.(input));
-      await bestEffort(() => this.effects.cancelEmbedScheduler?.(input));
-      await bestEffort(() => this.effects.cancelWorkerPools?.(input));
+      await bestEffort(() => effects.cancelSnapshotEffects?.(input));
+      await bestEffort(() => effects.cancelEmbedScheduler?.(input));
+      await bestEffort(() => effects.cancelWorkerPools?.(input));
     }
   }
 

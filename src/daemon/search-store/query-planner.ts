@@ -1,3 +1,7 @@
+import {
+  createPositionalBm25StatsLookup,
+  type PositionalBm25GlobalStats,
+} from '../../core/search/retrieval/positional/snapshot.js';
 import { SEARCH_TOKEN_CHANNELS } from '../../core/search/analysis/channels.js';
 import type { SearchTextAnalysis, SearchTokenChannel } from '../../core/search/analysis/channels.js';
 import type { SearchAnalyzerIdentity } from '../../core/search/analyzer.js';
@@ -101,7 +105,21 @@ export class SearchQueryPlanner {
   }
 }
 
+function queryStats(input: SearchQueryPlanInput): PositionalBm25GlobalStats {
+  const stats = input.snapshot.bm25Stats;
+  const lookup = createPositionalBm25StatsLookup(stats);
+  const rows: PositionalBm25GlobalStats['rows'][number][] = [];
+  for (const { channel, fieldId } of stats.corpusStats) {
+    for (const term of new Set(input.analysis.channels[channel])) {
+      const documentFrequency = lookup.documentFrequency(channel, term, fieldId);
+      if (documentFrequency > 0) rows.push({ channel, term, fieldId, documentFrequency });
+    }
+  }
+  return { ...stats, rows };
+}
+
 function partitionJobPlans(input: SearchQueryPlanInput, channels: readonly SearchTokenChannel[]): ShardTaskPlan[] {
+  const bm25Stats = queryStats(input);
   const needsDenseFanout = Boolean(input.queryVector && input.denseEmbeddingSet);
   const needsLinkFanout = Boolean(input.sourceDocumentId ? input.sourceDocumentId : input.sourcePath);
   return [...input.snapshot.segments]
@@ -121,7 +139,7 @@ function partitionJobPlans(input: SearchQueryPlanInput, channels: readonly Searc
       snapshot: {
         snapshotId: input.snapshot.snapshotId,
         pinToken: input.snapshot.pinToken,
-        bm25Stats: input.snapshot.bm25Stats,
+        bm25Stats,
         documents: EMPTY_DOCUMENTS_HANDLE,
         linkGraph: input.snapshot.linkGraph,
         segments: [entry.segment],

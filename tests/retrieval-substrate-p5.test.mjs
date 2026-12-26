@@ -1539,7 +1539,7 @@ test('AC1 AC2 Retrieve pins lexical corpus without query-time dense publication 
   await assertNotReadyAfter('retrieval-snapshot-mismatched', async (harness, envelope, paths) => {
     writeJson(path.join(paths.retrievalsDir, envelope.retrievalSnapshotId), {
       ...envelope,
-      corpusSnapshotId: `${envelope.corpusSnapshotId.slice(0, -1)}0`,
+      corpusSnapshotId: `${envelope.corpusSnapshotId.slice(0, -1)}${envelope.corpusSnapshotId.endsWith('0') ? '1' : '0'}`,
     });
   });
   await assertNotReadyAfter('vector-active-spec-mismatched', async (harness, envelope) => {

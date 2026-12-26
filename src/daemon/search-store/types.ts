@@ -38,12 +38,14 @@ export const SNAPSHOT_PERSISTENCE_SCHEMA = {
       'baseReuseImplementationIdentity?',
       'manifest',
       'canonicalManifestSha256',
+      'bounds',
+      'kiwiWords?',
       'documents',
       'diagnostics',
     ],
     diagnostics: ['schemaHash', 'analyzer', 'warnings?'],
     document: ['documentId', 'path', 'contentHash', 'partitionId', 'title', 'tags', 'snippetCorpus'],
-    snippetCorpus: ['bodyStartLine', 'lines', 'fallback'],
+    snippetCorpus: ['bodyStartLine', 'lines|zstd', 'segmentId?', 'checksum?', 'fallback'],
     snippetFallback: ['kind', 'snippetId?', 'line?'],
     snippetLine: ['snippetId', 'segmentId', 'documentId', 'byteStart', 'byteEnd', 'line', 'text', 'channels'],
   },
@@ -90,7 +92,7 @@ export type PersistedDocumentRecord = {
   partitionId: number;
   title: string;
   tags: string[];
-  snippetCorpus: SnapshotSnippetCorpus;
+  snippetCorpus: SnapshotSnippetCorpus | (PackedSnippets & { segmentId: string });
 };
 
 type SnapshotDiagnostics = {
@@ -100,6 +102,8 @@ type SnapshotDiagnostics = {
 };
 
 export type SnapshotEnvelope = {
+  kiwiWords?: { buckets: string[]; checksum: string };
+  bounds?: { entries: [string, number][]; checksum: string };
   schemaHash: string;
   snapshotId: string;
   corpusSnapshotId?: CorpusSnapshotId;
@@ -168,11 +172,13 @@ export type ParsedBuildDocument = {
   searchDocument: SearchBuildDocument;
   positionTokens: Record<'morph' | 'surface' | 'ngram', Record<SearchField, readonly string[]>>;
   canonicalRecord: CanonicalDocumentRecord;
-  snippetCorpus: ParsedSnippetCorpus;
+  snippetCorpus: ParsedSnippetCorpus | PackedSnippets;
   partitionId: number;
 };
 
 export type BuiltSnapshot = {
+  checkpoints?: string[];
+  kiwiWords?: SnapshotEnvelope['kiwiWords'];
   snapshotId: string;
   corpusSnapshotId: CorpusSnapshotId;
   identityTuple: SnapshotIdentityTuple;
@@ -197,7 +203,13 @@ export type SnapshotSnippetLine = SearchSnippet & {
 
 type SnapshotSnippetFallback = { kind: 'line'; snippetId: string } | { kind: 'title'; line: 1 };
 
-type SnapshotSnippetCorpus = {
+export type PackedSnippets = {
+  bodyStartLine: number;
+  fallback: SnapshotSnippetFallback;
+  zstd: string;
+  checksum: string;
+};
+export type SnapshotSnippetCorpus = {
   bodyStartLine: number;
   lines: SnapshotSnippetLine[];
   fallback: SnapshotSnippetFallback;

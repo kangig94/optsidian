@@ -139,6 +139,7 @@ export class DaemonWorkerPool {
   private readonly queue: Array<QueueItem<unknown>> = [];
   private readonly slots: WorkerSlot[] = [];
   private readonly cancelled = new Set<string>();
+  private idleAnalyzerTimer?: NodeJS.Timeout;
   private nextId = 1;
   private nextSlotId = 1;
   private lastVault: string | undefined;
@@ -187,6 +188,10 @@ export class DaemonWorkerPool {
 
   get name(): string {
     return this.options.name;
+  }
+
+  get size(): number {
+    return this.options.size;
   }
 
   get microbatchSize(): number {
@@ -336,6 +341,7 @@ export class DaemonWorkerPool {
 
   async close(): Promise<void> {
     this.closed = true;
+    clearTimeout(this.idleAnalyzerTimer);
     const closingMessage = `${this.options.name} pool is closing`;
     while (this.queue.length > 0) {
       const item = this.queue.shift();
@@ -483,6 +489,7 @@ export class DaemonWorkerPool {
         this.recordPoolRecovery();
         readyCallbacks.resolveReady();
         this.drain();
+        if (this.options.kind === 'analyzer' && !this.options.autoWarmup) this.releaseIdleAnalyzersLater();
       } else {
         this.handleWarmupFailure(
           slot,
@@ -508,6 +515,26 @@ export class DaemonWorkerPool {
       item.reject(poolError(message.error.code ?? 'INTERNAL', message.error.message));
     }
     this.drain();
+    if (this.options.kind === 'analyzer' && !this.options.autoWarmup) this.releaseIdleAnalyzersLater();
+  }
+
+  private releaseIdleAnalyzersLater() {
+    clearTimeout(this.idleAnalyzerTimer);
+    this.idleAnalyzerTimer = setTimeout(() => {
+      if (
+        this.closed ||
+        this.queue.length ||
+        this.slots.some((slot) => !slot.readyState || this.slotOccupied(slot) || slot.restarting)
+      )
+        return;
+      // Disposing the model alone leaves the WASM heap reserved by its worker.
+      // The next job recreates the lazy pool on demand.
+      for (const slot of this.slots.splice(0)) {
+        slot.restarting = true;
+        void slot.worker.terminate().catch(() => undefined);
+      }
+    }, 30000);
+    this.idleAnalyzerTimer.unref();
   }
 
   private handleWarmupFailure(slot: WorkerSlot, error: Error, readyCallbacks: ReadyCallbacks): void {
@@ -735,6 +762,10 @@ export class DaemonWorkerPool {
     const remaining = item.options.deadline - Date.now();
     item.timer = setTimeout(
       () => {
+        if (item.options.deadline > Date.now()) {
+          this.armDeadline(item);
+          return;
+        }
         const queuedIndex = this.queue.indexOf(item);
         if (queuedIndex >= 0) this.queue.splice(queuedIndex, 1);
         for (const slot of this.slots) {

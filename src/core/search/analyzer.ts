@@ -32,6 +32,7 @@ export type SearchAnalyzerRuntime = {
 };
 
 export type SearchAnalyzer = {
+  observedKiwiWords?: Map<string, string[]>;
   identity: SearchAnalyzerIdentity;
   degradedAnalyzer?: SearchAnalyzer;
   reconcileTargetAnalyzer?: SearchAnalyzer;
@@ -156,12 +157,31 @@ function createServedSearchAnalyzer(identity: SearchAnalyzerIdentity): SearchAna
 export function createInlineQueryAnalyzer(
   identity: SearchAnalyzerIdentity,
   rawQuery: string,
+  lookup?: (word: string) => string[] | undefined,
 ): SearchAnalyzer | undefined {
   const served = createServedSearchAnalyzer(identity);
   if (served) return served;
   const name = identity.name.trim().toLowerCase();
   if (name !== 'router' && name !== 'intl') return undefined;
-  if (searchTextNeedsBlockingAnalyzer(rawQuery, identity)) return undefined;
+  if (searchTextNeedsBlockingAnalyzer(rawQuery, identity)) {
+    if (!lookup) return undefined;
+    const words = new Map<string, string[]>();
+    for (const run of scriptRuns(normalizeAnalyzerInput(rawQuery))) {
+      if (run.script !== 'hangul' || words.has(run.text)) continue;
+      const tokens = lookup(run.text);
+      if (!tokens) return undefined;
+      words.set(run.text, tokens);
+    }
+    const tokenize = (text: string) =>
+      tokenizeRoutedText(text, ['ko'], {
+        tokens(word) {
+          const tokens = words.get(word);
+          if (!tokens) throw new Error('query is outside the pinned Kiwi vocabulary');
+          return tokens;
+        },
+      });
+    return { identity, tokenize: async (text) => tokenize(text), tokenizeBatch: async (texts) => texts.map(tokenize) };
+  }
   return createRouterAnalyzer(parseDeclaredSearchAnalyzers((identity.declaredAnalyzers ?? []).join(',')), {
     node: identity.node,
     ...(identity.icu ? { icu: identity.icu } : {}),
@@ -577,12 +597,21 @@ function createKiwiAnalyzer(
         reconcileTargetAnalyzer: targetAnalyzer,
       };
     }
+    const observedKiwiWords = new Map<string, string[]>();
+    const recordingKiwi = kiwi && {
+      tokens(text: string) {
+        const tokens = kiwi.tokens(text);
+        if (text.length <= 64 && observedKiwiWords.size < 131072) observedKiwiWords.set(text, tokens);
+        return tokens;
+      },
+    };
     return {
+      observedKiwiWords,
       identity: kiwiRouterIdentity(normalizedDeclared, active, runtime),
       degradedAnalyzer,
       isTerminalLoadError: (error) => manager.isTerminalLoadError(error),
       tokenize: async (text) => tokenizeRoutedText(text, normalizedDeclared, kiwi),
-      tokenizeBatch: async (texts) => texts.map((text) => tokenizeRoutedText(text, normalizedDeclared, kiwi)),
+      tokenizeBatch: async (texts) => texts.map((text) => tokenizeRoutedText(text, normalizedDeclared, recordingKiwi)),
     };
   };
 

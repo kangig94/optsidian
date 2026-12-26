@@ -89,6 +89,7 @@ export type DaemonRequestBase<M extends string, P> = {
   requestId: string;
   method: M;
   deadline: number;
+  renewOnProgress?: boolean;
   cancellationId?: string;
   traceId?: string;
   incarnation?: string;
@@ -100,6 +101,7 @@ type ProfiledPayload = {
 };
 
 export type ParseBuildDocumentsWorkerResult = {
+  kiwiWords?: [string, string[]][];
   analyzerIdentity: SearchAnalyzerIdentity;
   documents: ParsedBuildDocument[];
 };

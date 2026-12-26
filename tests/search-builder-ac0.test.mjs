@@ -68,9 +68,9 @@ test('AC0 full-build golden snapshot ids stay byte-identical', async () => {
     partitionBits: 1,
   });
 
-  assert.equal(built.snapshotId, '8426d352228321d8ce9724417c5c9597d71fc222774a91c0b6c41fea25dcb33e');
-  assert.equal(built.corpusSnapshotId, '25275eb61c403daa3ac39d6f85fc22580382f69a017a0c20354eb42e3d6d0632');
-  assert.equal(built.linkGraphId, '0479f8cbf8ad5934b2cbc2554078015e05374bfa98e62f6a48b2902f0d2c7871');
+  assert.equal(built.snapshotId, '51a856c2fbc3176b437fcf5613fc940d0aef456b53128733b5e27175cd9e3aad');
+  assert.equal(built.corpusSnapshotId, 'f490bbcd1c4560e687d13f5b4cc1a8c5f5620864be15568a093b9218a92f493a');
+  assert.equal(built.linkGraphId, '630eecc6cfa04e183d9a701eeb0d826d72867ed87ec3ffe16f760cbf99352d8c');
   assert.equal(built.canonicalManifestSha256, built.snapshotId);
   assert.deepEqual(
     built.segments.map((segment) => segment.hash),

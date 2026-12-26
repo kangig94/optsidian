@@ -47,7 +47,7 @@ export type SearchExecutionState = {
 const SEARCH_EXECUTION_STATE_CACHE_LIMIT =
   envPositiveInt(process.env, 'OPTSIDIAN_SEARCH_EXECUTION_CACHE_SNAPSHOTS') ?? 2;
 const searchExecutionStateCache = new Map<string, SearchExecutionState>();
-const bm25SingleTermBoundCache = new Map<string, ReadonlyMap<string, number>>();
+const bm25SingleTermBoundCache = new WeakMap<SearchSnapshot, ReadonlyMap<string, number>>();
 const searchExecutionStateCacheCounters = {
   hits: 0,
   misses: 0,
@@ -65,7 +65,7 @@ export function cachedSearchExecutionStateFromHandle(handle: SearchExecutionSnap
     searchExecutionStateCacheCounters.hits += 1;
     searchExecutionStateCache.delete(cacheKey);
     searchExecutionStateCache.set(cacheKey, cached);
-    return { state: cached, cacheHit: true };
+    return { state: { snapshot: { ...cached.snapshot, bm25Stats: handle.bm25Stats } }, cacheHit: true };
   }
   searchExecutionStateCacheCounters.misses += 1;
   const state = searchExecutionStateFromHandle(handle);
@@ -111,7 +111,7 @@ export function searchExecutionStateFromShardHandle(handle: SearchExecutionSnaps
       snapshotId: handle.snapshotId,
       documentCount: segments.reduce((sum, segment) => sum + segment.projection.documentCount(), 0),
       segments,
-      bm25Stats: cached.snapshot.bm25Stats,
+      bm25Stats: handle.bm25Stats,
       ...(cached.snapshot.linkGraph ? { linkGraph: cached.snapshot.linkGraph } : {}),
     },
   };
@@ -119,7 +119,7 @@ export function searchExecutionStateFromShardHandle(handle: SearchExecutionSnaps
 
 export function warmSearchExecutionSnapshot(handle: SearchExecutionSnapshotHandle): SearchExecutionWarmResult {
   const result = cachedSearchExecutionStateFromHandle(handle);
-  snapshotBm25SingleTermBounds(result.state.snapshot);
+
   return {
     snapshotId: result.state.snapshot.snapshotId,
     cacheHit: result.cacheHit,
@@ -153,6 +153,12 @@ export function exactDominanceBoundForSearchHandle(input: {
   snapshot: SearchExecutionSnapshotHandle;
   analysis: SearchTextAnalysis;
 }): ExactDominanceBound {
+  if (input.snapshot.bounds)
+    return exactDominanceLambda({
+      channelTermCounts: queryChannelTermCounts(input.analysis.channels),
+      fields: input.search.fields ?? [...SEARCH_PROPERTIES],
+      bm25SingleTermBounds: new Map(input.snapshot.bounds),
+    });
   const snapshot = cachedSearchExecutionStateFromHandle(input.snapshot).state.snapshot;
   return exactDominanceBoundForSearchSnapshot({
     snapshot,
@@ -173,53 +179,67 @@ export function exactDominanceBoundForSearchSnapshot(input: {
   });
 }
 
-function snapshotBm25SingleTermBounds(snapshot: SearchSnapshot): ReadonlyMap<string, number> {
-  const cached = bm25SingleTermBoundCache.get(snapshot.snapshotId);
-  if (cached) {
-    bm25SingleTermBoundCache.delete(snapshot.snapshotId);
-    bm25SingleTermBoundCache.set(snapshot.snapshotId, cached);
-    return cached;
-  }
+type BoundGroup = { channel: SearchTokenChannel; fieldId: number; length: number; frequency: number; terms: string[] };
+const groupsBySegment = new WeakMap<Uint8Array, BoundGroup[]>();
 
+// With field length and term frequency fixed, the rarest term gives the exact
+// maximum. Only the document frequencies and corpus averages change on reuse.
+function boundGroups(segment: SearchSnapshot['segments'][number]) {
+  const cached = groupsBySegment.get(segment.bytes);
+  if (cached) return cached;
+  const lengths = createSearchFieldLengthLookup();
+  const groups = new Map<string, BoundGroup>();
+  for (const posting of segment.postings.allPostings()) {
+    const separator = posting.term.indexOf('\u0000');
+    const channel = posting.term.slice(0, separator) as SearchTokenChannel;
+    const fieldId = posting.fieldId;
+    const length = lengths(segment, posting.docId, channel, fieldId);
+    const frequency = posting.positions.length;
+    const key = [channel, fieldId, length, frequency].join('/');
+    let group = groups.get(key);
+    if (!group) {
+      group = { channel, fieldId, length, frequency, terms: [] };
+      groups.set(key, group);
+    }
+    group.terms.push(posting.term.slice(separator + 1));
+  }
+  const result = [...groups.values()];
+  groupsBySegment.set(segment.bytes, result);
+  return result;
+}
+
+export function snapshotBm25SingleTermBounds(snapshot: SearchSnapshot): ReadonlyMap<string, number> {
+  const cached = bm25SingleTermBoundCache.get(snapshot);
+  if (cached) return cached;
   const bounds = new Map<string, number>();
   for (const channel of SEARCH_TOKEN_CHANNELS) {
     for (const field of SEARCH_PROPERTIES) bounds.set(bm25BoundKey(channel, field), 0);
   }
 
   const bm25StatsLookup = createPositionalBm25StatsLookup(snapshot.bm25Stats);
-  const fieldLengthLookup = createSearchFieldLengthLookup();
   for (const segment of snapshot.segments) {
-    for (const posting of segment.postings.allPostings()) {
-      const field = POSITIONAL_FIELD_BY_ID[posting.fieldId];
+    for (const { channel, fieldId, length, frequency, terms } of boundGroups(segment)) {
+      const field = POSITIONAL_FIELD_BY_ID[fieldId];
       if (!field) continue;
-      const separator = posting.term.indexOf('\u0000');
-      const channel = posting.term.slice(0, separator) as SearchTokenChannel;
-      const term = posting.term.slice(separator + 1);
-      const key = bm25BoundKey(channel, field);
-      const maxScore = bounds.get(key);
-      if (maxScore === undefined) continue;
-      const fieldLength = fieldLengthLookup(segment, posting.docId, channel, posting.fieldId);
-      const score = bm25TermScoreFromStatsLookup(
-        bm25StatsLookup,
-        channel,
-        term,
-        posting.fieldId,
-        posting.positions.length,
-        fieldLength,
-      );
-      if (!Number.isFinite(score) || score < 0) {
-        throw new Error(`invalid BM25 bound observation for ${channel}/${field}/${term}`);
+      let rarest = '',
+        minimum = Infinity;
+      for (const term of terms) {
+        const count = bm25StatsLookup.documentFrequency(channel, term, fieldId);
+        if (count > 0 && count < minimum) {
+          minimum = count;
+          rarest = term;
+        }
+        if (count === 1) break;
       }
-      if (score > maxScore) bounds.set(key, score);
+      if (!rarest) continue;
+      const key = bm25BoundKey(channel, field);
+      const score = bm25TermScoreFromStatsLookup(bm25StatsLookup, channel, rarest, fieldId, frequency, length);
+      if (!Number.isFinite(score) || score < 0) throw new Error('invalid BM25 bound observation for ' + key);
+      if (score > (bounds.get(key) ?? 0)) bounds.set(key, score);
     }
   }
 
-  bm25SingleTermBoundCache.set(snapshot.snapshotId, bounds);
-  while (bm25SingleTermBoundCache.size > SEARCH_EXECUTION_STATE_CACHE_LIMIT) {
-    const oldest = bm25SingleTermBoundCache.keys().next().value;
-    if (oldest === undefined) break;
-    bm25SingleTermBoundCache.delete(oldest);
-  }
+  bm25SingleTermBoundCache.set(snapshot, bounds);
   return bounds;
 }
 
