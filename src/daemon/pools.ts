@@ -15,7 +15,8 @@ import {
   buildCanonicalSearchSnapshotFromSegments,
   documentProjectionsFromParses,
   scanBuildDocuments,
-  shuffleParsedBuildDocumentsByPartition,
+  partitionBuildPaths,
+  sortBuildSnapshotDocumentProjections,
   sortParsedBuildDocuments,
   type BuildSnapshotBase,
   type ReduceBuildSegmentInput,
@@ -180,7 +181,8 @@ export class AnalyzerWorkerPool {
   ): Promise<BuiltSnapshot> {
     const analyzerIdentity = await this.warmAnalyzerIdentity();
     if (base) {
-      const analyzer = this.buildSnapshotAnalyzer(analyzerIdentity, options, base);
+      const buckets = new Map<number, Record<string, string[]>>();
+      const analyzer = this.buildSnapshotAnalyzer(analyzerIdentity, options, base, buckets);
       const built = await buildCanonicalSearchSnapshot({
         vaultRoot,
         analyzer,
@@ -194,16 +196,33 @@ export class AnalyzerWorkerPool {
         base.envelope.kiwiWords,
         analyzer.observedKiwiWords,
         built.manifest.bm25GlobalStatsRows,
+        buckets,
       );
       this.analyzerIdentityValue = built.diagnostics.analyzer;
       return built;
     }
+    return this.buildFullSnapshot(
+      vaultRoot,
+      analyzerIdentity,
+      options,
+      partitionBits ?? DEFAULT_PARTITION_BITS,
+      normalizeIndexAffectingSearchSettings(searchSettings),
+      checkpoint,
+    );
+  }
+
+  private async buildFullSnapshot(
+    vaultRoot: string,
+    analyzerIdentity: SearchAnalyzerIdentity,
+    options: WorkerPoolRunOptions,
+    effectivePartitionBits: number,
+    effectiveSearchSettings: IndexAffectingSearchSettings,
+    checkpoint?: { dir: string; implementation: string },
+  ): Promise<BuiltSnapshot> {
     options.onProgress?.({ phase: 'scanning', completed: 0 });
     const scan = scanBuildDocuments(vaultRoot);
     options.onProgress?.({ phase: 'scanning', total: scan.files.length, completed: scan.files.length });
-    const effectivePartitionBits = partitionBits ?? DEFAULT_PARTITION_BITS;
-    const effectiveSearchSettings = normalizeIndexAffectingSearchSettings(searchSettings);
-    const parseBatches = chunk(scan.files, this.pool.microbatchSize);
+    const partitions = partitionBuildPaths(scan.files, effectivePartitionBits);
     const checkpoints = checkpoint
       ? new ParseCheckpoints(
           checkpoint.dir,
@@ -215,30 +234,65 @@ export class AnalyzerWorkerPool {
         )
       : undefined;
     const kiwiWords = new Map<string, string[]>();
-    const documents = sortParsedBuildDocuments(
-      await this.parseBuildDocumentBatches(
-        scan.root,
-        parseBatches,
-        effectivePartitionBits,
-        effectiveSearchSettings,
-        options,
-        kiwiWords,
-        checkpoints,
-      ),
-    );
-    const partitionEntries = shuffleParsedBuildDocumentsByPartition(documents);
-    const segments = sortBuiltSegmentsByPartitionId(await this.reduceBuildSegments(partitionEntries, options));
+    const checkpointFiles: string[] = [];
+    let parsed = 0;
+    let indexed = 0;
+    let folded = 0;
+    const workerOptions = withoutProgress(options);
+    const parse = {
+      vaultRoot: scan.root,
+      partitionBits: effectivePartitionBits,
+      searchSettings: effectiveSearchSettings,
+      options: workerOptions,
+      checkpoints,
+      kiwiWords,
+      report(batch: readonly string[], count: number) {
+        parsed += batch.length;
+        indexed += count;
+        options.onProgress?.({
+          phase: 'parsing',
+          total: scan.files.length,
+          completed: parsed,
+          current: batch.at(-1),
+          message: String(indexed) + ' indexed',
+        });
+      },
+    };
+    options.onProgress?.({ phase: 'parsing', total: scan.files.length, completed: 0 });
+    // Release token arrays as each partition is folded. Only projections and encoded bytes survive.
+    const results = await mapIndexBatches(partitions, this.pool.size ?? 1, async ([partitionId, files]) => {
+      const batches = chunk(files, this.pool.microbatchSize);
+      if (checkpoints) for (const batch of batches) checkpointFiles.push(checkpoints.file(batch));
+      const documents = sortParsedBuildDocuments(await this.parseBuildDocumentBatches(batches, parse));
+      if (!documents.length) return undefined;
+      const segment = await this.pool.run<ReduceBuildSegmentWorkerResult>(
+        { type: 'reduceBuildSegment', payload: { mode: 'full', partitionId, documents } },
+        workerOptions,
+      );
+      folded++;
+      if (parsed === scan.files.length)
+        options.onProgress?.({
+          phase: 'segmenting',
+          total: partitions.length,
+          completed: folded,
+          current: String(partitionId),
+        });
+      return { segment, projections: documentProjectionsFromParses(documents) };
+    });
+    const segments = sortBuiltSegmentsByPartitionId(results.flatMap((r) => (r ? [r.segment] : [])));
+    const documents = sortBuildSnapshotDocumentProjections(results.flatMap((r) => r?.projections ?? []));
+    options.onProgress?.({ phase: 'segmenting', total: segments.length, completed: segments.length });
     const built = buildCanonicalSearchSnapshotFromSegments({
       vaultRoot: scan.root,
       scannedPaths: scan.files,
       analyzerIdentity,
       partitionBits: effectivePartitionBits,
       searchSettings: effectiveSearchSettings,
-      documents: documentProjectionsFromParses(documents, scan.documents),
+      documents,
       segments,
     });
     built.kiwiWords = packKiwiWords(kiwiWords);
-    if (checkpoints) built.checkpoints = parseBatches.map((batch) => checkpoints.file(batch));
+    if (checkpoints) built.checkpoints = checkpointFiles;
     this.analyzerIdentityValue = built.diagnostics.analyzer;
     return built;
   }
@@ -247,9 +301,10 @@ export class AnalyzerWorkerPool {
     identity: SearchAnalyzerIdentity,
     options: WorkerPoolRunOptions,
     base: BuildSnapshotBase,
+    buckets: Map<number, Record<string, string[]>>,
   ): SearchAnalyzer {
     const table = base.envelope.kiwiWords;
-    const lookup = table ? kiwiLookup(table, new Map()) : undefined;
+    const lookup = table ? kiwiLookup(table, buckets) : undefined;
     const observedKiwiWords = new Map<string, string[]>();
     return {
       observedKiwiWords,
@@ -293,20 +348,19 @@ export class AnalyzerWorkerPool {
   }
 
   private async parseBuildDocumentBatches(
-    vaultRoot: string,
     batches: readonly (readonly string[])[],
-    partitionBits: number,
-    searchSettings: IndexAffectingSearchSettings,
-    options: WorkerPoolRunOptions,
-    kiwiWords: Map<string, string[]>,
-    checkpoints?: ParseCheckpoints,
+    context: {
+      vaultRoot: string;
+      partitionBits: number;
+      searchSettings: IndexAffectingSearchSettings;
+      options: WorkerPoolRunOptions;
+      kiwiWords: Map<string, string[]>;
+      report: (batch: readonly string[], count: number) => void;
+      checkpoints?: ParseCheckpoints;
+    },
   ): Promise<ParsedBuildDocument[]> {
-    options.onProgress?.({ phase: 'parsing', total: totalItems(batches), completed: 0 });
-    let completed = 0;
-    let indexed = 0;
-    const total = totalItems(batches);
-    const workerOptions = withoutProgress(options);
-    const results = await mapIndexBatches(batches, this.pool.size ?? 1, async (batch) => {
+    const { vaultRoot, partitionBits, searchSettings, options, kiwiWords, report, checkpoints } = context;
+    const results = await mapIndexBatches(batches, 1, async (batch) => {
       const saved = checkpoints?.read(batch);
       const result =
         saved ??
@@ -320,7 +374,7 @@ export class AnalyzerWorkerPool {
               searchSettings,
             },
           },
-          workerOptions,
+          options,
         ));
       this.analyzerIdentityValue = commonAnalyzerIdentity([result.analyzerIdentity], this.analyzerIdentityValue);
       if (!saved) checkpoints?.write(batch, result);
@@ -328,45 +382,10 @@ export class AnalyzerWorkerPool {
         if (kiwiWords.size >= 131072) break;
         kiwiWords.set(word, tokens);
       }
-      completed += batch.length;
-      indexed += result.documents.length;
-      options.onProgress?.({
-        phase: 'parsing',
-        total,
-        completed,
-        current: batch[batch.length - 1],
-        message: String(indexed) + ' indexed',
-      });
+      report(batch, result.documents.length);
       return result.documents;
     });
     return results.flat();
-  }
-
-  private async reduceBuildSegments(
-    partitionEntries: readonly (readonly [partitionId: number, documents: readonly ParsedBuildDocument[]])[],
-    options: WorkerPoolRunOptions,
-  ): Promise<BuiltSegment[]> {
-    options.onProgress?.({ phase: 'segmenting', total: partitionEntries.length, completed: 0 });
-    let completed = 0;
-    const workerOptions = withoutProgress(options);
-    const segments = await mapIndexBatches(partitionEntries, this.pool.size ?? 1, async ([partitionId, documents]) => {
-      const segment = await this.pool.run<ReduceBuildSegmentWorkerResult>(
-        {
-          type: 'reduceBuildSegment',
-          payload: { mode: 'full', partitionId, documents },
-        },
-        workerOptions,
-      );
-      completed += 1;
-      options.onProgress?.({
-        phase: 'segmenting',
-        total: partitionEntries.length,
-        completed,
-        current: String(partitionId),
-      });
-      return segment;
-    });
-    return segments;
   }
 
   private async reduceBuildSegmentInputs(
@@ -864,10 +883,6 @@ function withoutProgress(options: WorkerPoolRunOptions): WorkerPoolRunOptions {
       return options.deadline;
     },
   };
-}
-
-function totalItems(batches: readonly (readonly unknown[])[]): number {
-  return batches.reduce((sum, batch) => sum + batch.length, 0);
 }
 
 function stableJson(value: unknown): string {

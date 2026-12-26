@@ -6,8 +6,13 @@ import { applyVaultPatch } from '../core/apply-patch.js';
 import { editVaultFile } from '../core/edit.js';
 import { writeVaultFile } from '../core/write.js';
 import type { EditParams, EditSelector, LineRange } from '../core/types.js';
-import { usagePayload } from '../cli/help.js';
-import { UsageError } from '../errors.js';
+import { parseArgs } from '../cli/args.js';
+import { runRead } from '../cli/commands/read.js';
+import { runSearch } from '../cli/commands/search.js';
+import { resolveVaultRoot as resolveCommandVault, hasVaultPathArg } from '../cli/vault.js';
+import { maybeCheckForUpdateNotice } from '../update/notice.js';
+import { commandHelpText, usagePayload } from '../cli/help.js';
+import { isCliError, UsageError } from '../errors.js';
 import { runAsyncTool, runTool, type ToolPayload } from './result.js';
 import { cliEntryScript, scriptExecArgv } from '../entry-scripts.js';
 
@@ -56,6 +61,8 @@ const commandRunArgsSchema = z.object({
     ),
 });
 
+export type QueryVaultResolver = () => string | Promise<string>;
+
 type UsageToolArgs = z.infer<typeof usageArgsSchema>;
 type WriteToolArgs = z.infer<typeof writeArgsSchema>;
 type EditToolArgs = z.infer<typeof editArgsSchema>;
@@ -64,21 +71,28 @@ type CommandRunToolArgs = z.infer<typeof commandRunArgsSchema>;
 
 type OptsidianToolHandlers = {
   command_map(args: UsageToolArgs): CallToolResult;
-  command_run(args: CommandRunToolArgs): CallToolResult;
+  command_run(args: CommandRunToolArgs): Promise<CallToolResult>;
   write(args: WriteToolArgs): CallToolResult;
   edit(args: EditToolArgs): Promise<CallToolResult>;
   apply_patch(args: PatchToolArgs): CallToolResult;
 };
 
-export function createToolHandlers(resolveVaultRoot: () => string, onToolCall?: () => void): OptsidianToolHandlers {
+export function createToolHandlers(
+  resolveVaultRoot: () => string,
+  onToolCall?: () => void,
+  queryVault: QueryVaultResolver = resolveVaultRoot,
+): OptsidianToolHandlers {
   const afterTool = () => {
     onToolCall?.();
   };
   return {
     command_map: () => runTool(() => usagePayload()),
     command_run: (args) =>
-      runTool(() => {
-        const result = runOptsidianCommand(args);
+      runAsyncTool(async () => {
+        const result =
+          args.command === 'read' || args.command === 'search'
+            ? await runQueryCommand(args, queryVault)
+            : runOptsidianCommand(args);
         afterTool();
         return result;
       }),
@@ -103,12 +117,38 @@ export function createToolHandlers(resolveVaultRoot: () => string, onToolCall?: 
   };
 }
 
-// Run any optsidian command (CLI-only or native-delegated) by invoking the sibling
-// optsidian CLI as a child process. The MCP server runs outside the host Bash sandbox,
-// so the child inherits that: native-delegated commands (para-zk:*, other plugin
-// commands) reach the running Obsidian over its unix socket, and CLI-only commands
-// (read/search/similarity/grep/frontmatter) read the vault — identically to the real CLI. This is
-// the only tool that drives native/plugin commands; the file-mutation tools above do not.
+async function runQueryCommand(
+  { command, args = [] }: CommandRunToolArgs,
+  sessionVault: QueryVaultResolver,
+): Promise<ToolPayload> {
+  const parsed = parseArgs([command, ...args]);
+  const success = (stdout: string, stderr = '') => ({ ok: true, command, exit_code: 0, stdout, stderr });
+  try {
+    if (parsed.raw.includes('--help') || parsed.values.get('help') === 'true')
+      return success(commandHelpText(command) ?? '');
+    const vault = hasVaultPathArg(parsed) || parsed.values.has('vault') ? resolveCommandVault(parsed) : sessionVault();
+    const stdout = command === 'read' ? runRead(parsed, await vault) : await runSearch(parsed, vault);
+    let stderr = '';
+    const notice = await maybeCheckForUpdateNotice({
+      cacheOnly: true,
+      diagnostic: (message) => {
+        stderr += 'warning: ' + message + '\n';
+      },
+    });
+    if (notice) stderr += notice.message + '\n';
+    return success(stdout, stderr);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return {
+      ok: false,
+      command,
+      exit_code: isCliError(error) ? error.exitCode : 1,
+      stdout: '',
+      stderr: 'Error: ' + message + '\n',
+    };
+  }
+}
+
 function runOptsidianCommand(args: CommandRunToolArgs): ToolPayload {
   const cliBin = cliEntryScript();
   const argv = [...scriptExecArgv(cliBin), cliBin, args.command, ...(args.args ?? [])];
@@ -140,8 +180,9 @@ export function registerOptsidianTools(
   server: McpServer,
   resolveVaultRoot: () => string,
   onToolCall?: () => void,
+  queryVault?: QueryVaultResolver,
 ): void {
-  const handlers = createToolHandlers(resolveVaultRoot, onToolCall);
+  const handlers = createToolHandlers(resolveVaultRoot, onToolCall, queryVault);
   server.registerTool(
     'command_map',
     {

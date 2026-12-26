@@ -89,7 +89,13 @@ The search daemon owns the hot search path:
 - Keep analyzer workers isolated. A single Kiwi instance should process one request at a time.
   Parallelism comes from query and index worker pools with isolated analyzer instances.
 - Persist line-level snippet data during indexing so search does not reread and retokenize matched
-  files only to build snippets.
+  files only to build snippets. Compressed line sets share immutable, checksum-addressed files
+  by partition across snapshots. Small ones stay inline to avoid a separate durable write per tiny note.
+- The v9 builder defaults to 64 partitions. The first query rebuilds an older lexical index once.
+  A query joins an in-flight save and checks freshness again. During an explicit rebuild it can still
+  use the previous snapshot with a stale warning. To update exact BM25 maxima, unchanged segments
+  reuse term groups by field length and frequency. A shortened group is valid only while a saved
+  term still occurs in exactly one document. Otherwise the segment is scanned again.
 - Build updated snapshots in the background, then atomically swap the active snapshot. Search
   should always run against one deterministic snapshot.
 - Keep all ordering stable with explicit tie-breakers, usually score first and path second.

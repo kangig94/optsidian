@@ -651,6 +651,15 @@ test('optsidian-mcp recovers in the same session once native vault resolution be
     assert.equal(first.isError, true);
     assert.equal(first.structuredContent?.errorType, 'runtime');
 
+    const query = payload(
+      await client.callTool({ name: 'command_run', arguments: { command: 'read', args: ['path=late.md'] } }),
+    );
+    const native = spawnSync(process.execPath, [path.resolve('dist/optsidian'), 'read', 'path=late.md'], {
+      env: mcpProcessEnv({ OPTSIDIAN_OBSIDIAN_BIN: fake }),
+      encoding: 'utf8',
+    });
+    assert.equal(query.stderr, native.stderr);
+    assert.equal(query.exit_code, native.status);
     fs.writeFileSync(state, `${vault}\n`);
 
     const second = await client.callTool({
@@ -661,6 +670,64 @@ test('optsidian-mcp recovers in the same session once native vault resolution be
     assert.equal(fs.readFileSync(path.join(vault, 'late.md'), 'utf8'), 'x\n');
   } finally {
     await client.close();
+  }
+});
+
+test('command_run preserves CLI diagnostics for a missing native executable', async (t) => {
+  const env = mcpProcessEnv({ OPTSIDIAN_VAULT_PATH: '', OPTSIDIAN_OBSIDIAN_BIN: path.join(tempRoot(), 'missing') });
+  const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+  const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
+  const client = new Client({ name: 'missing-binary-test', version: '1.0.0' });
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [mcpBin], env, stderr: 'pipe' }));
+  t.after(() => client.close());
+  const actual = payload(
+    await client.callTool({ name: 'command_run', arguments: { command: 'read', args: ['path=a.md'] } }),
+  );
+  const expected = spawnSync(process.execPath, [path.resolve('dist/optsidian'), 'read', 'path=a.md'], {
+    env,
+    encoding: 'utf8',
+  });
+  assert.equal(actual.exit_code, 1);
+  assert.equal(actual.stderr, expected.stderr);
+});
+
+test('command_run handles read and search directly with CLI output and errors', async (t) => {
+  const dir = tempRoot();
+  const vault = tempVault();
+  fs.writeFileSync(path.join(vault, 'item.md'), 'fixtureword\n');
+  const guard = path.join(dir, 'guard.cjs');
+  fs.writeFileSync(guard, "if (['read', 'search'].includes(process.argv[2])) throw Error('unexpected CLI subprocess')");
+  const env = mcpProcessEnv({ OPTSIDIAN_VAULT_PATH: tempVault(), XDG_CONFIG_HOME: dir });
+  const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+  const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
+  const client = new Client({ name: 'direct-query-test', version: '1.0.0' });
+  await client.connect(
+    new StdioClientTransport({
+      command: process.execPath,
+      args: [mcpBin, '--vault-path', vault],
+      env: { ...env, NODE_OPTIONS: '--require="' + guard.split(path.sep).join('/') + '"' },
+      stderr: 'pipe',
+    }),
+  );
+  t.after(() => client.close());
+  for (const [command, ...args] of [
+    ['read', 'path=item.md', 'format=json'],
+    ['read', 'path=missing.md'],
+    ['read', 'vault=', 'path=item.md'],
+    ['read', 'vault=Other', 'path=item.md'],
+    ['search', 'fixtureword', 'format=json'],
+    ['search', 'limit=-1', 'fixtureword'],
+    ['search', '--help'],
+  ]) {
+    const actual = payload(await client.callTool({ name: 'command_run', arguments: { command, args } }));
+    const expected = spawnSync(
+      process.execPath,
+      [path.resolve('dist/optsidian'), command, ...args, 'vault-path=' + vault],
+      { env, encoding: 'utf8' },
+    );
+    assert.equal(actual.exit_code, expected.status, actual.stderr);
+    assert.equal(actual.stdout, expected.stdout);
+    assert.equal(actual.stderr, expected.stderr);
   }
 });
 
@@ -684,6 +751,9 @@ test('optsidian-mcp follows the active vault on each tool call when no fixed vau
     }),
     stderr: 'pipe',
   });
+  const read = async () =>
+    payload(await client.callTool({ name: 'command_run', arguments: { command: 'read', args: ['path=switch.md'] } }))
+      .stdout;
   const client = new Client({ name: 'optsidian-mcp-switch-test', version: '1.0.0' });
 
   await client.connect(transport);
@@ -695,6 +765,7 @@ test('optsidian-mcp follows the active vault on each tool call when no fixed vau
     assert.equal(first.structuredContent?.command, 'write');
     assert.equal(fs.readFileSync(path.join(firstVault, 'switch.md'), 'utf8'), 'first\n');
 
+    assert.match(await read(), /first/);
     fs.writeFileSync(state, `${secondVault}\n`);
 
     const second = await client.callTool({
@@ -702,6 +773,7 @@ test('optsidian-mcp follows the active vault on each tool call when no fixed vau
       arguments: { path: 'switch.md', content: 'second\n' },
     });
     assert.equal(second.structuredContent?.command, 'write');
+    assert.match(await read(), /second/);
     assert.equal(fs.readFileSync(path.join(secondVault, 'switch.md'), 'utf8'), 'second\n');
     assert.equal(fs.readFileSync(path.join(firstVault, 'switch.md'), 'utf8'), 'first\n');
   } finally {

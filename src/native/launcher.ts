@@ -1,4 +1,9 @@
-import { spawnSync, type SpawnSyncOptionsWithStringEncoding, type SpawnSyncReturns } from 'node:child_process';
+import {
+  execFile,
+  spawnSync,
+  type SpawnSyncOptionsWithStringEncoding,
+  type SpawnSyncReturns,
+} from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { UsageError } from '../errors.js';
@@ -120,6 +125,28 @@ export function findObsidianAppLaunch(
   return undefined;
 }
 
+type CapturedProcess = Pick<SpawnSyncReturns<string>, 'stdout' | 'stderr' | 'status' | 'error'>;
+
+export async function captureObsidianProcess(args: string[], env: NodeJS.ProcessEnv): Promise<CapturedProcess> {
+  const argv = vaultFirst(args);
+  const run = (refreshCache: boolean) =>
+    new Promise<CapturedProcess>((resolve) => {
+      execFile(
+        obsidianBin(env),
+        argv,
+        { env: buildLaunchEnv(env, { refreshCache }), encoding: 'utf8', windowsHide: true },
+        (error, stdout, stderr) => {
+          if (error && typeof error.code !== 'number') resolve({ stdout, stderr, status: null, error });
+          else resolve({ stdout, stderr, status: error ? Number(error.code) : 0 });
+        },
+      ).stdin?.end();
+    });
+  const result = await run(false);
+  if (!shouldRetryObsidianRun(result, undefined)) return result;
+  clearObsidianLaunchEnvCache();
+  return run(true);
+}
+
 export function runObsidianSync(args: string[], options: RunObsidianOptions = {}): SpawnSyncReturns<string> {
   const baseEnv = options.env ?? process.env;
   let result = spawnObsidian(args, { ...options, env: buildLaunchEnv(baseEnv, options) });
@@ -167,7 +194,7 @@ function vaultFirst(args: string[]): string[] {
   return [...args.filter(selectsVault), ...args.filter((arg) => !selectsVault(arg))];
 }
 
-function shouldRetryObsidianRun(result: SpawnSyncReturns<string>, stdio: RunObsidianOptions['stdio']): boolean {
+function shouldRetryObsidianRun(result: CapturedProcess, stdio: RunObsidianOptions['stdio']): boolean {
   if (process.platform !== 'linux' || stdio === 'inherit' || result.error || result.status === 0) {
     return false;
   }

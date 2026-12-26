@@ -15,9 +15,9 @@ import { activeSnapshotFromEdition } from './helpers/edition-ledger.mjs';
 
 const PRE_CHANGE_SCHEMA_DIGEST = '298ed77e0d89ac164671c8104225d1f292e955d75ed27423de49d169e185afac';
 const SEARCH_SETTINGS = { ngram: false };
-const PINNED_INDEX_BUILD_VERSION = 'daemon-positional-build-v8';
+const PINNED_INDEX_BUILD_VERSION = 'daemon-positional-build-v9';
 const PINNED_ANALYZER_VERSION = 'router-intl-kiwi-link-render-v2';
-const PINNED_LEXICAL_RUNTIME_PROFILE_IDENTITY = '5dea99fdf8a43ad2330e0a03526c0c6fd3d0b45a03a8e4921aa9b5cdb3924591';
+const PINNED_LEXICAL_RUNTIME_PROFILE_IDENTITY = '7c132f345fc6b0a9e00e6b3f2ab88ccadfb729cbaed9ffa0d29ab243b43f40a3';
 
 function sha256(bytes) {
   return crypto.createHash('sha256').update(bytes).digest('hex');

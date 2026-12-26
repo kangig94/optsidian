@@ -31,6 +31,7 @@ export function updateKiwiWords(
   base: WordTable | undefined,
   changed: ReadonlyMap<string, string[]> | undefined,
   rows: readonly (readonly [string, number, string, number])[],
+  bucketsReadDuringParse?: ReadonlyMap<number, Record<string, string[]>>,
 ) {
   if (!base && !changed?.size) return undefined;
   if (!base) return packKiwiWords(changed ?? new Map());
@@ -44,7 +45,7 @@ export function updateKiwiWords(
   }
   let remaining = 131072;
   const buckets = base.buckets.map((bucket, i) => {
-    const existing = unpackBucket(bucket);
+    const existing = bucketsReadDuringParse?.get(i) ?? unpackBucket(bucket);
     const pending = additions.get(i);
     let dirty = false;
     for (const word of Object.keys(existing)) {
@@ -112,7 +113,7 @@ export function packSnippets(corpus: ParsedSnippetCorpus): ParsedSnippetCorpus |
   };
 }
 
-export function verifySnippets(corpus: PersistedDocumentRecord['snippetCorpus']) {
+export function verifySnippets(corpus: SnapshotSnippetCorpus | PackedSnippets) {
   if ('zstd' in corpus && crypto.hash('sha256', corpus.zstd) !== corpus.checksum)
     throw new Error('snippet checksum mismatch');
 }

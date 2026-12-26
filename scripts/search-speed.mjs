@@ -81,7 +81,8 @@ try {
   for (const query of ['은하수', '은하수', 'telescope', '관측소', '자료 분석']) run('search', query, 'limit=5');
   run('index', 'status');
   fs.appendFileSync(path.join(vault, '0.md'), '\n빙하탐사\n');
-  run('search', '빙하탐사', 'limit=5');
+  const immediate = run('search', '빙하탐사', 'limit=5');
+  if (immediate.matches[0]?.path !== '0.md') throw Error('first search missed edit');
   run('index', 'refresh');
   const updated = run('search', '빙하탐사', 'limit=5');
   if (updated.matches[0]?.path !== '0.md') throw Error('published edit missing');

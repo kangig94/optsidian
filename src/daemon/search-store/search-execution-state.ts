@@ -1,3 +1,4 @@
+import type { BoundGroup, BoundHints } from './types.js';
 import { SEARCH_TOKEN_CHANNELS } from '../../core/search/analysis/channels.js';
 import type {
   SearchTextAnalysis,
@@ -179,14 +180,9 @@ export function exactDominanceBoundForSearchSnapshot(input: {
   });
 }
 
-type BoundGroup = { channel: SearchTokenChannel; fieldId: number; length: number; frequency: number; terms: string[] };
-const groupsBySegment = new WeakMap<Uint8Array, BoundGroup[]>();
-
 // With field length and term frequency fixed, the rarest term gives the exact
 // maximum. Only the document frequencies and corpus averages change on reuse.
 function boundGroups(segment: SearchSnapshot['segments'][number]) {
-  const cached = groupsBySegment.get(segment.bytes);
-  if (cached) return cached;
   const lengths = createSearchFieldLengthLookup();
   const groups = new Map<string, BoundGroup>();
   for (const posting of segment.postings.allPostings()) {
@@ -204,13 +200,20 @@ function boundGroups(segment: SearchSnapshot['segments'][number]) {
     group.terms.push(posting.term.slice(separator + 1));
   }
   const result = [...groups.values()];
-  groupsBySegment.set(segment.bytes, result);
+  for (const group of result) group.terms = [...new Set(group.terms)];
   return result;
 }
 
-export function snapshotBm25SingleTermBounds(snapshot: SearchSnapshot): ReadonlyMap<string, number> {
+function snapshotBm25SingleTermBounds(snapshot: SearchSnapshot) {
   const cached = bm25SingleTermBoundCache.get(snapshot);
   if (cached) return cached;
+  const { bounds } = computeBounds(snapshot);
+  bm25SingleTermBoundCache.set(snapshot, bounds);
+  return bounds;
+}
+
+export function computeBounds(snapshot: SearchSnapshot, previous?: BoundHints) {
+  const hints: BoundHints = {};
   const bounds = new Map<string, number>();
   for (const channel of SEARCH_TOKEN_CHANNELS) {
     for (const field of SEARCH_PROPERTIES) bounds.set(bm25BoundKey(channel, field), 0);
@@ -218,9 +221,21 @@ export function snapshotBm25SingleTermBounds(snapshot: SearchSnapshot): Readonly
 
   const bm25StatsLookup = createPositionalBm25StatsLookup(snapshot.bm25Stats);
   for (const segment of snapshot.segments) {
-    for (const { channel, fieldId, length, frequency, terms } of boundGroups(segment)) {
+    // A term found in one document proves the smallest possible positive DF.
+    // Fall back to the complete segment if every such witness has disappeared.
+    const old = previous?.[segment.segmentId];
+    const reusable = old?.every(
+      (group) =>
+        !group.partial ||
+        group.terms.some((term) => bm25StatsLookup.documentFrequency(group.channel, term, group.fieldId) === 1),
+    );
+    const groups = reusable && old ? old : boundGroups(segment);
+    const saved: BoundGroup[] = [];
+    for (const group of groups) {
+      const { channel, fieldId, length, frequency, terms } = group;
       const field = POSITIONAL_FIELD_BY_ID[fieldId];
       if (!field) continue;
+      const witnesses: string[] = [];
       let rarest = '',
         minimum = Infinity;
       for (const term of terms) {
@@ -229,18 +244,22 @@ export function snapshotBm25SingleTermBounds(snapshot: SearchSnapshot): Readonly
           minimum = count;
           rarest = term;
         }
-        if (count === 1) break;
+        if (count === 1) {
+          witnesses.push(term);
+          if (witnesses.length === 4 || terms.length <= 64) break;
+        }
       }
+      if (terms.length <= 64 || !witnesses.length) saved.push(group);
+      else saved.push({ ...group, terms: witnesses, partial: true });
       if (!rarest) continue;
       const key = bm25BoundKey(channel, field);
       const score = bm25TermScoreFromStatsLookup(bm25StatsLookup, channel, rarest, fieldId, frequency, length);
       if (!Number.isFinite(score) || score < 0) throw new Error('invalid BM25 bound observation for ' + key);
       if (score > (bounds.get(key) ?? 0)) bounds.set(key, score);
     }
+    hints[segment.segmentId] = saved;
   }
-
-  bm25SingleTermBoundCache.set(snapshot, bounds);
-  return bounds;
+  return { bounds, hints };
 }
 
 function touchCachedState(snapshotId: string): SearchExecutionState | undefined {

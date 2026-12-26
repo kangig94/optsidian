@@ -175,7 +175,7 @@ const COMMAND_HELP: Record<ImplementedCommand, CommandHelp> = {
       },
       {
         name: 'search.partitionBits=<n>',
-        description: 'Index partition-scheme bits; default 4. Changing it rebuilds the index',
+        description: 'Index partition-scheme bits; default 6. Changing it rebuilds the index',
       },
       { name: 'search.queryWorkers=<n>', description: 'Latency analyzer worker count' },
       { name: 'search.indexWorkers=<n>', description: 'Throughput analyzer worker count' },

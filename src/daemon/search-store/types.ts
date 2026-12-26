@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { SearchAnalyzerIdentity } from '../../core/search/analyzer.js';
-import type { SearchTokenChannelTerms } from '../../core/search/analysis/channels.js';
+import type { SearchTokenChannel, SearchTokenChannelTerms } from '../../core/search/analysis/channels.js';
 import type { UnresolvedNoteLink } from '../../core/search/analysis/links.js';
 import type {
   CorpusSnapshotId,
@@ -38,14 +38,14 @@ export const SNAPSHOT_PERSISTENCE_SCHEMA = {
       'baseReuseImplementationIdentity?',
       'manifest',
       'canonicalManifestSha256',
-      'bounds',
+      'bounds-with-term-witnesses',
       'kiwiWords?',
       'documents',
       'diagnostics',
     ],
     diagnostics: ['schemaHash', 'analyzer', 'warnings?'],
     document: ['documentId', 'path', 'contentHash', 'partitionId', 'title', 'tags', 'snippetCorpus'],
-    snippetCorpus: ['bodyStartLine', 'lines|zstd', 'segmentId?', 'checksum?', 'fallback'],
+    snippetCorpus: ['bodyStartLine', 'lines|partition-zstd', 'segmentId?', 'checksum?', 'fallback'],
     snippetFallback: ['kind', 'snippetId?', 'line?'],
     snippetLine: ['snippetId', 'segmentId', 'documentId', 'byteStart', 'byteEnd', 'line', 'text', 'channels'],
   },
@@ -101,9 +101,19 @@ type SnapshotDiagnostics = {
   warnings?: readonly string[];
 };
 
+export type BoundGroup = {
+  channel: SearchTokenChannel;
+  fieldId: number;
+  length: number;
+  frequency: number;
+  terms: string[];
+  partial?: boolean;
+};
+export type BoundHints = Record<string, BoundGroup[]>;
+
 export type SnapshotEnvelope = {
   kiwiWords?: { buckets: string[]; checksum: string };
-  bounds?: { entries: [string, number][]; checksum: string };
+  bounds?: { entries: [string, number][]; hints: BoundHints; checksum: string };
   schemaHash: string;
   snapshotId: string;
   corpusSnapshotId?: CorpusSnapshotId;
