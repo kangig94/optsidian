@@ -24,6 +24,7 @@ export function vaultPathArg(args: ParsedArgs): string | undefined {
 
 export function resolveVaultRoot(args: ParsedArgs, env: NodeJS.ProcessEnv = process.env): string {
   const vault = vaultArg(args);
+  if (vault === '') throw new UsageError('vault=<name> requires a value');
   const explicitVaultPath = vaultPathArg(args);
   const envVaultPath = env.OPTSIDIAN_VAULT_PATH ? env.OPTSIDIAN_VAULT_PATH : undefined;
   const vaultPath = explicitVaultPath ?? envVaultPath;
@@ -36,7 +37,7 @@ export function resolveVaultRoot(args: ParsedArgs, env: NodeJS.ProcessEnv = proc
   return rememberVaultAccess(resolveObsidianVaultRoot({ vault, env }), env);
 }
 
-function rememberVaultAccess(vaultRoot: string, env: NodeJS.ProcessEnv): string {
+export function rememberVaultAccess(vaultRoot: string, env: NodeJS.ProcessEnv): string {
   recordVaultAccess(vaultRoot, { env });
   return vaultRoot;
 }

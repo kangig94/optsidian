@@ -80,7 +80,7 @@ import {
   type SnapshotSnippetLine,
 } from './types.js';
 
-export const DEFAULT_PARTITION_BITS = 4;
+export const DEFAULT_PARTITION_BITS = 6;
 
 // INDEX_BUILD_VERSION — the single manual lever for index identity (domain A).
 // It folds the snapshot-tuple shape, the partition scheme, the segment-encoding
@@ -92,7 +92,7 @@ export const DEFAULT_PARTITION_BITS = 4;
 // The daemon's binary hash is folded only into baseReuseImplementationIdentity,
 // a separate reuse fence that can force a full recompute without changing any
 // content-addressed snapshot or corpus identity.
-export const INDEX_BUILD_VERSION = 'daemon-positional-build-v8';
+export const INDEX_BUILD_VERSION = 'daemon-positional-build-v9';
 export { INDEX_AFFECTING_SEARCH_SETTINGS_HASH };
 
 type BuildInput = {
@@ -107,7 +107,7 @@ type BuildInput = {
 
 export type BuildSnapshotBase = {
   verified?: { bytes: ReadonlyMap<string, Uint8Array>; stats: ReadonlyMap<string, readonly CanonicalBm25FieldStats[]> };
-  scanCache?: BuildScanCache;
+  scan?: BuildDocumentScan;
   envelope: SnapshotEnvelope;
   segmentsDir: string;
   baseReuseImplementationIdentity?: string;
@@ -119,7 +119,7 @@ export type BuildDocumentScan = {
   documents: readonly BuildDocumentScanRecord[];
 };
 
-export type BuildDocumentScanRecord = {
+type BuildDocumentScanRecord = {
   relPath: string;
   path: string;
   contentHash: string;
@@ -228,7 +228,7 @@ export async function buildCanonicalSearchSnapshot(input: BuildInput): Promise<B
   const partitionBits = input.partitionBits ?? DEFAULT_PARTITION_BITS;
   const searchSettings = normalizeIndexAffectingSearchSettings(input.searchSettings);
   input.progress?.({ phase: 'scanning', completed: 0 });
-  const scan = scanBuildDocuments(input.vaultRoot, input.base?.scanCache);
+  const scan = input.base?.scan ?? scanBuildDocuments(input.vaultRoot);
   input.progress?.({ phase: 'scanning', total: scan.files.length, completed: scan.files.length });
   const identityTuple = snapshotIdentityTupleForAnalyzerIdentity(
     input.analyzer.identity,
@@ -250,7 +250,7 @@ export async function buildCanonicalSearchSnapshot(input: BuildInput): Promise<B
     analyzerIdentity: input.analyzer.identity,
     partitionBits,
     searchSettings,
-    documents: documentProjectionsFromParses(documents, scan.documents),
+    documents: documentProjectionsFromParses(documents),
     segments: builtSegments,
   });
 }
@@ -299,7 +299,7 @@ async function buildCanonicalSearchSnapshotIncremental(
   );
   const retainedDocumentIds = retainedDocumentIdsForProjection(liveRecords, reusedPartitionIds, affectedPlans);
   const documents = sortBuildSnapshotDocumentProjections([
-    ...documentProjectionsFromParses(affectedDocuments, scan.documents),
+    ...documentProjectionsFromParses(affectedDocuments),
     ...documentProjectionsFromRetainedBase(liveRecords, retainedDocumentIds, baseDocuments, baseProjectionPartitions),
   ]);
   const segments = sortBuiltSegmentsByPartitionId([
@@ -660,7 +660,18 @@ export function sortParsedBuildDocuments(documents: readonly ParsedBuildDocument
   return sorted;
 }
 
-export function shuffleParsedBuildDocumentsByPartition(
+export function partitionBuildPaths(files: readonly string[], bits: number) {
+  const paths = new Map<number, string[]>();
+  for (const file of files) {
+    const id = partitionIdForDocument(sha256(utf8(normalizeVaultRelativePath(file))), bits);
+    const group = paths.get(id) ?? [];
+    group.push(file);
+    paths.set(id, group);
+  }
+  return [...paths.entries()].sort(([left], [right]) => left - right);
+}
+
+function shuffleParsedBuildDocumentsByPartition(
   documents: readonly ParsedBuildDocument[],
 ): Array<readonly [partitionId: number, documents: readonly ParsedBuildDocument[]]> {
   assertParsedDocumentsSortedByDocumentId(documents);
@@ -908,16 +919,11 @@ function parseMarkdownNoteLinks(
 
 export function documentProjectionsFromParses(
   documents: readonly ParsedBuildDocument[],
-  scanRecords: readonly BuildDocumentScanRecord[] = [],
 ): BuildSnapshotDocumentProjection[] {
-  const scanRecordByPath = new Map(scanRecords.map((record) => [record.path, record]));
-  return documents.map((document) => documentProjectionFromParse(document, scanRecordByPath.get(document.path)));
+  return documents.map(documentProjectionFromParse);
 }
 
-function documentProjectionFromParse(
-  document: ParsedBuildDocument,
-  scanRecord?: BuildDocumentScanRecord,
-): BuildSnapshotDocumentProjection {
+function documentProjectionFromParse(document: ParsedBuildDocument): BuildSnapshotDocumentProjection {
   return {
     liveManifest: {
       documentId: document.documentId,
@@ -935,7 +941,7 @@ function documentProjectionFromParse(
     links: {
       documentId: document.documentId,
       path: document.path,
-      unresolvedLinks: scanRecord?.unresolvedLinks ?? document.unresolvedLinks,
+      unresolvedLinks: document.unresolvedLinks,
     },
   };
 }
@@ -1223,7 +1229,7 @@ function persistedProjectionFromBaseDocument(
   };
 }
 
-function sortBuildSnapshotDocumentProjections(
+export function sortBuildSnapshotDocumentProjections(
   documents: readonly BuildSnapshotDocumentProjection[],
 ): BuildSnapshotDocumentProjection[] {
   const sorted = [...documents].sort((left, right) =>

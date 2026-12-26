@@ -3,7 +3,7 @@ import { DEFAULT_READ_MAX_LINES, readVaultFile } from '../../core/read.js';
 import { UsageError } from '../../errors.js';
 import { parseFormat, renderRead } from '../render.js';
 
-export function runRead(args: ParsedArgs, vaultRoot: string): void {
+export function runRead(args: ParsedArgs, vaultRoot: string): string {
   const explicitLines = getValue(args, 'lines');
   const head = parsePositiveInt(getValue(args, 'head'), 'head');
   const tail = parsePositiveInt(getValue(args, 'tail'), 'tail');
@@ -22,5 +22,5 @@ export function runRead(args: ParsedArgs, vaultRoot: string): void {
     context,
     maxLines,
   });
-  process.stdout.write(renderRead(result, parseFormat(getValue(args, 'format'))));
+  return renderRead(result, parseFormat(getValue(args, 'format')));
 }

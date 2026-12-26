@@ -156,6 +156,13 @@ export class ProfileRuntime {
     this.startSaveWatcher = options.startSaveWatcher ?? startRetrievalSaveWatcher;
     this.saveWatcherDebounceMs = options.saveWatcherDebounceMs;
     this.saveWatcherFallbackPollMs = options.saveWatcherFallbackPollMs;
+    // Overlap the first save's analyzer startup with the initial snapshot load.
+    if (
+      profile.workers.index === 1 &&
+      (profile.analyzer.extraLangs.includes('ko') || profile.analyzer.mode === 'kiwi')
+    ) {
+      void pools.throughputAnalyzer.warmup(1).catch(() => undefined);
+    }
     this.saveMutationDeadlineMs = options.saveMutationDeadlineMs ?? SEARCH_DAEMON_DEFAULT_MUTATION_DEADLINE_MS;
   }
 
@@ -286,17 +293,11 @@ export class ProfileRuntime {
         this.enqueueSaveSnapshot(canonicalVaultRoot, marks);
       },
     };
-    if (this.saveWatcherDebounceMs !== undefined) options.debounceMs = this.saveWatcherDebounceMs;
+    // Coalesce the rename/write events of a save while the next CLI is starting.
+    options.debounceMs = this.saveWatcherDebounceMs ?? 50;
     if (this.saveWatcherFallbackPollMs !== undefined) options.fallbackPollMs = this.saveWatcherFallbackPollMs;
     const watcher = this.startSaveWatcher(options);
     this.saveWatchers.set(canonicalVaultRoot, watcher);
-    // Start one model while the vault is active so the first save need not load Kiwi.
-    if (
-      this.profile.workers.index === 1 &&
-      (this.profile.analyzer.extraLangs.includes('ko') || this.profile.analyzer.mode === 'kiwi')
-    ) {
-      void this.pools.throughputAnalyzer.warmup(1).catch(() => undefined);
-    }
   }
 
   stopSaveWatcherForVault(vaultRoot: string): void {

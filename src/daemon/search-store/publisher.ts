@@ -585,9 +585,39 @@ export class VaultPublisher {
     return this.frontierJournal.recordScanBoundary();
   }
 
-  private lexicalBuilds = 0;
-  get isIndexing(): boolean {
-    return this.lexicalBuilds > 0;
+  private rebuilds = 0;
+  private latestUpdate?: Promise<VaultPublisherIntentResult>;
+
+  get isRebuilding(): boolean {
+    return this.rebuilds > 0;
+  }
+
+  async waitForUpdate(deadline?: number): Promise<void> {
+    if (!this.latestUpdate) return;
+    // Recheck the committed edition even after a failed update. A reader's
+    // deadline only bounds its own wait, never the shared publication.
+    const done = this.latestUpdate.catch(() => undefined);
+    if (deadline === undefined) {
+      await done;
+      return;
+    }
+    const expired = new PublisherLaneTimeoutError('deadline exceeded waiting for index update');
+    const remaining = deadline - this.now();
+    if (remaining <= 0) throw expired;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        done,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(expired);
+          }, remaining);
+        }),
+      ]);
+      if (this.now() >= deadline) throw expired;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   enqueue(intent: VaultPublisherIntent): Promise<VaultPublisherIntentResult> {
@@ -605,10 +635,17 @@ export class VaultPublisher {
       this.dropStructuralEnvelope(envelope, abortReason(intent.signal) ?? new Error('Publisher intent was cancelled.'));
       return deferred.promise;
     }
-    if (intent.kind === 'rebuild' || intent.kind === 'refresh' || intent.kind === 'save') {
-      this.lexicalBuilds++;
+    if (intent.kind === 'save' || intent.kind === 'refresh') {
+      this.latestUpdate = deferred.promise;
       const release = () => {
-        this.lexicalBuilds--;
+        if (this.latestUpdate === deferred.promise) this.latestUpdate = undefined;
+      };
+      void deferred.promise.then(release, release);
+    }
+    if (intent.kind === 'rebuild') {
+      this.rebuilds++;
+      const release = () => {
+        this.rebuilds--;
       };
       void deferred.promise.then(release, release);
     }

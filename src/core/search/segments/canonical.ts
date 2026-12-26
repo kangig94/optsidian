@@ -199,7 +199,6 @@ type LexicalCorpusIdentity = {
   tombstoneHash: string;
   bm25StatsSchemaId: typeof CANONICAL_BM25_STATS_SCHEMA_ID;
   corpusStats: readonly CanonicalBm25CorpusStats[];
-  bm25GlobalStatsRows: readonly CanonicalBm25GlobalStatsRow[];
   bm25GlobalStatsHash: string;
   partitions: readonly CanonicalPartitionDescriptor[];
 };
@@ -359,6 +358,7 @@ export function canonicalSegmentHash(input: CanonicalSegment | Uint8Array): stri
   return sha256(bytes);
 }
 
+// The verified statistics digest already commits to every row. Both identities use that digest.
 export function canonicalSnapshotManifestBytes(manifest: CanonicalSnapshotManifest): Uint8Array {
   return canonicalValueBytes({
     identityTuple: manifest.identityTuple as { readonly [key: string]: CanonicalValue | undefined },
@@ -371,7 +371,6 @@ export function canonicalSnapshotManifestBytes(manifest: CanonicalSnapshotManife
       documentCount: field.documentCount,
       totalFieldLength: field.totalFieldLength,
     })),
-    bm25GlobalStatsRows: manifest.bm25GlobalStatsRows.map((row) => [row[0], row[1], row[2], row[3]]),
     bm25GlobalStatsHash: manifest.bm25GlobalStatsHash,
     partitions: manifest.partitions.map((partition) => ({
       partitionId: partition.partitionId,
@@ -407,7 +406,6 @@ function lexicalCorpusIdentityFromManifest(manifest: CanonicalSnapshotManifest):
       documentCount: field.documentCount,
       totalFieldLength: field.totalFieldLength,
     })),
-    bm25GlobalStatsRows: manifest.bm25GlobalStatsRows.map((row) => [row[0], row[1], row[2], row[3]]),
     bm25GlobalStatsHash: manifest.bm25GlobalStatsHash,
     partitions: manifest.partitions.map((partition) => ({
       partitionId: partition.partitionId,
@@ -453,7 +451,7 @@ function canonicalBm25GlobalStatsBytes(stats: Omit<CanonicalBm25GlobalStats, 'bm
       documentCount: field.documentCount,
       totalFieldLength: field.totalFieldLength,
     })),
-    rows: stats.bm25GlobalStatsRows.map((row) => [row[0], row[1], row[2], row[3]]),
+    rows: stats.bm25GlobalStatsRows,
   });
 }
 

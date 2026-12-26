@@ -84,7 +84,7 @@ Optimized commands resolve paths relative to the selected vault root.
 
 For MCP, vault selection happens when a vault-dependent tool is called. Without a fixed path, each call runs native `obsidian vault info=path` and uses the current active vault.
 
-On Linux, `optsidian` and `optsidian-mcp` try to recover the Obsidian GUI launch context at runtime when the current process is missing the usual GUI session variables. If Obsidian GUI may be closed, provide a fixed vault path. When set, MCP stays pinned to that path and does not follow active vault changes in the GUI. Without a resolved vault, the MCP server still connects and mutation tools return a runtime error telling the client to launch Obsidian GUI or configure a fixed vault path.
+On Linux, `optsidian` and `optsidian-mcp` try to recover the Obsidian GUI launch context at runtime when the current process is missing the usual GUI session variables. If Obsidian GUI may be closed, provide a fixed vault path. A fixed MCP path pins mutation tools and supplies the default for `command_run` with `read` or `search`. Explicit selectors on these two commands can override `--vault-path`. Other commands run in the sibling CLI with their own arguments and environment. Without a resolved vault, the MCP server still connects and mutation tools return a runtime error telling the client to launch Obsidian GUI or configure a fixed vault path.
 
 ```bash
 optsidian-mcp --vault-path /path/to/vault
@@ -115,7 +115,7 @@ optsidian-mcp register
 
 In Windows PowerShell 5.1, type `curl.exe` instead of `curl`.
 
-npm owns the installed files, the commands on `PATH`, and removal. `optsidian-mcp register` adds the server to the Claude and Codex CLIs it finds as `node <package>/dist/optsidian-mcp`; add `--vault-path <path>`, or set `OPTSIDIAN_VAULT_PATH`, to pin it to one vault. It does not invoke the native `obsidian` CLI.
+npm owns the installed files, the commands on `PATH`, and removal. `optsidian-mcp register` adds the server to the Claude and Codex CLIs it finds as `node <package>/dist/optsidian-mcp`; add `--vault-path <path>`, or set `OPTSIDIAN_VAULT_PATH`, to set its default vault for in-process tools. It does not invoke the native `obsidian` CLI.
 
 Update to the latest release, only check for one, or choose a version:
 
@@ -260,7 +260,7 @@ optsidian index clear
 
 `index warm` loads or refreshes daemon snapshots for discovered vaults. It reads Obsidian's vault registry from `OBSIDIAN_CONFIG` when set, otherwise from the standard Obsidian config locations such as `$XDG_CONFIG_HOME/obsidian/obsidian.json`, `~/.config/obsidian/obsidian.json`, Flatpak's Obsidian config path, macOS Application Support, or `%APPDATA%\obsidian\obsidian.json`. `vault-path=<path>` limits warmup to one vault.
 
-`OPTSIDIAN_SEARCH_EXTRA_LANGS=ko` or `search.extraLangs=ko` enables Kiwi Korean analysis in daemon worker pools. The Kiwi model is downloaded lazily into `$XDG_CACHE_HOME/optsidian/kiwi/`. `search.analyzer=intl|kiwi` selects the analyzer policy, `search.ngram=true|false` controls the opt-in Korean ngram channel, `search.partitionBits=<n>` (default 4, or `OPTSIDIAN_SEARCH_PARTITION_BITS`) sets the index partition scheme — it is index-affecting, so changing it rebuilds the index under a new store identity — `search.queryWorkers` and `search.indexWorkers` size the latency and indexing analyzer pools, and `search.executionWorkers` sizes the search execution pool. Search execution defaults to one worker per four logical CPU cores, capped at 4 workers and never below 1. Request timeouts are controlled at the daemon RPC/request layer. The daemon process remains resident after request release; embedding model sessions unload on their own model lifecycle when idle. Search query history is not persisted. Repeated query analysis is cached only in daemon memory, capped at 64 entries by default, and can be disabled with `search.queryCacheSize=0` or `OPTSIDIAN_SEARCH_QUERY_CACHE_SIZE=0`.
+`OPTSIDIAN_SEARCH_EXTRA_LANGS=ko` or `search.extraLangs=ko` enables Kiwi Korean analysis in daemon worker pools. The Kiwi model is downloaded lazily into `$XDG_CACHE_HOME/optsidian/kiwi/`. `search.analyzer=intl|kiwi` selects the analyzer policy, `search.ngram=true|false` controls the opt-in Korean ngram channel, `search.partitionBits=<n>` (default 6, or `OPTSIDIAN_SEARCH_PARTITION_BITS`) sets the index partition scheme — it is index-affecting, so changing it rebuilds the index under a new store identity — `search.queryWorkers` and `search.indexWorkers` size the latency and indexing analyzer pools, and `search.executionWorkers` sizes the search execution pool. Search execution defaults to one worker per four logical CPU cores, capped at 4 workers and never below 1. Request timeouts are controlled at the daemon RPC/request layer. The daemon process remains resident after request release; embedding model sessions unload on their own model lifecycle when idle. Search query history is not persisted. Repeated query analysis is cached only in daemon memory, capped at 64 entries by default, and can be disabled with `search.queryCacheSize=0` or `OPTSIDIAN_SEARCH_QUERY_CACHE_SIZE=0`.
 
 Global settings are written to `$XDG_CONFIG_HOME/optsidian/settings.json`, or `~/.config/optsidian/settings.json` when `XDG_CONFIG_HOME` is unset. A project-local `.optsidian/settings.json` is read as an override when present, but the `config` command does not create or edit it. Environment variables still override file settings:
 
@@ -449,6 +449,8 @@ command_map, command_run, write, edit, apply_patch
 ```
 
 MCP calls use JSON arguments, not shell tokens. This means values such as `$HOME`, backticks, `$(...)`, YAML frontmatter, and fenced code blocks are delivered as raw strings. `command_run` is the MCP-to-CLI bridge for CLI-only and native-delegated Optsidian commands.
+
+For `read` and `search`, `command_run` calls the CLI handlers in the MCP process. An explicit `vault-path` overrides the session default. As in the CLI, combining `vault=<name>` with `OPTSIDIAN_VAULT_PATH` is an error. Without a fixed path, each call resolves the active vault again. Other commands still run through the sibling CLI. Search, read and index status only consult cached update notices.
 
 For search and similarity through MCP, call `command_run` with the CLI command and include `format=json` in `args`; the returned `stdout` contains the same JSON envelope documented above, including the `dense` signal for vector/hybrid/similarity retrieve flows. The `command_run` input schema stays generic (`command` plus argv-style `args`) because it can run read-only commands and mutating/native-delegated commands; its broad tool annotations are therefore unchanged.
 

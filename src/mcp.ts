@@ -6,7 +6,7 @@ import { createSearchDaemonClient, stopSearchDaemon } from './daemon/client.js';
 import { mcpHelpText, parseMcpArgs } from './mcp/config.js';
 import { registerMcpServer, unregisterMcpServer } from './mcp/registration.js';
 import { createOptsidianMcpServer } from './mcp/server.js';
-import { resolveObsidianVaultRoot, resolveVaultPathInput } from './native/obsidian.js';
+import { activeVaultPath, resolveObsidianVaultRoot, resolveVaultPathInput } from './native/obsidian.js';
 import { OPTSIDIAN_VERSION } from './version.js';
 
 // Windows would otherwise run a `git.exe` or `gh.exe` lying in the working directory before the one on PATH.
@@ -39,7 +39,8 @@ async function main(): Promise<void> {
   }
 
   const resolveVaultRoot = createMcpVaultResolver(config);
-  const server = createOptsidianMcpServer({ resolveVaultRoot });
+  const queryVault = config.vaultPath ? resolveVaultRoot : () => activeVaultPath(process.env).then(rememberVaultAccess);
+  const server = createOptsidianMcpServer({ resolveVaultRoot, queryVault });
   warmBootSearchDaemon();
   const transport = new StdioServerTransport();
   await server.connect(transport);

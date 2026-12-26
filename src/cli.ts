@@ -1,11 +1,12 @@
 #!/usr/bin/env node
+import { argv, activeVault } from './cli/startup.js';
 import { isMainThread, workerData } from 'node:worker_threads';
 import { parseArgs } from './cli/args.js';
 import { runDelegatedObsidian } from './cli/delegate.js';
 import { UsageError, isCliError } from './errors.js';
 import { commandHelpText, helpText } from './cli/help.js';
 import { commandPolicy } from './cli/policy.js';
-import { hasVaultPathArg, resolveVaultRoot } from './cli/vault.js';
+import { hasVaultPathArg, resolveVaultRoot, rememberVaultAccess } from './cli/vault.js';
 import { runApplyPatch } from './cli/commands/apply-patch.js';
 import { runCopy } from './cli/commands/copy.js';
 import { runEdit } from './cli/commands/edit.js';
@@ -26,19 +27,9 @@ import { runSearchDaemonWorker } from './daemon/worker-entry.js';
 import { maybeCheckForUpdateNotice } from './update/notice.js';
 import { OPTSIDIAN_VERSION } from './version.js';
 
-// Windows would otherwise run a `git.exe` or `gh.exe` lying in the working directory before the one on PATH.
-process.env.NoDefaultCurrentDirectoryInExePath = '1';
-
 async function main(): Promise<void> {
-  const argv = commandFirst(process.argv.slice(2));
   await runMain(argv);
   await writeUpdateNoticeIfNeeded(argv);
-}
-
-// The native CLI takes `vault=<name>` before the command; accept that order for every command.
-function commandFirst(argv: string[]): string[] {
-  const at = argv.findIndex((token) => !token.startsWith('vault='));
-  return at > 0 ? [argv[at], ...argv.slice(0, at), ...argv.slice(at + 1)] : argv;
 }
 
 async function runMain(argv: string[]): Promise<void> {
@@ -102,24 +93,30 @@ async function runMain(argv: string[]): Promise<void> {
     runConfig(args);
     return;
   }
-  if (command === 'index' && (args.positionals[0] === 'warm' || args.positionals[0] === 'stop')) {
+  if (
+    command === 'index' &&
+    (args.positionals[0] === 'warm' ||
+      args.positionals[0] === 'stop' ||
+      (!hasVaultPathArg(args) && !args.values.has('vault') && (args.positionals[0] ?? 'status') === 'status'))
+  ) {
     await runIndex(args);
     return;
   }
 
+  if (command === 'search' || command === 'read') {
+    const vault = activeVault
+      ? activeVault.then((root) => rememberVaultAccess(root, process.env))
+      : resolveVaultRoot(args);
+    process.stdout.write(command === 'search' ? await runSearch(args, vault) : runRead(args, await vault));
+    return;
+  }
   const vaultRoot = resolveVaultRoot(args);
   switch (command) {
-    case 'read':
-      runRead(args, vaultRoot);
-      return;
     case 'grep':
       await runGrep(args, vaultRoot);
       return;
     case 'frontmatter':
       runFrontmatter(args, vaultRoot);
-      return;
-    case 'search':
-      await runSearch(args, vaultRoot);
       return;
     case 'similarity':
       await runSimilarity(args, vaultRoot);
@@ -159,6 +156,10 @@ async function writeUpdateNoticeIfNeeded(argv: string[], env: NodeJS.ProcessEnv 
   if (!shouldCheckForUpdateNotice(argv)) return;
   const notice = await maybeCheckForUpdateNotice({
     env,
+    cacheOnly:
+      argv[0] === 'read' ||
+      argv[0] === 'search' ||
+      (argv[0] === 'index' && (parseArgs(argv).positionals[0] ?? 'status') === 'status'),
     diagnostic: (message) => process.stderr.write(`warning: ${message}\n`),
   });
   if (notice) {

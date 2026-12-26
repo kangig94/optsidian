@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { RuntimeError } from '../errors.js';
-import { runObsidianSync } from './launcher.js';
+import { runObsidianSync, captureObsidianProcess } from './launcher.js';
 import { canonicalPath } from '../canonical-path.js';
 
 export { runObsidianSync, shouldRefreshObsidianLaunch } from './launcher.js';
@@ -59,7 +59,16 @@ export function resolveObsidianVaultRoot(options: { vault?: string; env?: NodeJS
   const argv = ['vault', 'info=path'];
   if (options.vault !== undefined) argv.push(`vault=${options.vault}`);
 
-  const result = captureObsidian(argv, options.env);
+  return vaultFromCapture(captureObsidian(argv, options.env), options.vault);
+}
+
+export async function activeVaultPath(env: NodeJS.ProcessEnv): Promise<string> {
+  const result = await captureObsidianProcess(['vault', 'info=path'], env);
+  if (result.error) throw new RuntimeError('Failed to run obsidian: ' + result.error.message);
+  return vaultFromCapture({ stdout: result.stdout, stderr: result.stderr, status: result.status ?? 1 });
+}
+
+function vaultFromCapture(result: ObsidianCapture, vault?: string) {
   if (result.status !== 0) {
     const details = (result.stderr || result.stdout).trim();
     throw new RuntimeError(details || 'Failed to resolve Obsidian vault path');
@@ -71,7 +80,7 @@ export function resolveObsidianVaultRoot(options: { vault?: string; env?: NodeJS
   }
   // An unknown vault name is reported on stdout with exit code 0.
   if (root === 'Vault not found.') {
-    throw new RuntimeError(`Obsidian vault not found: ${options.vault}`);
+    throw new RuntimeError(`Obsidian vault not found: ${vault}`);
   }
   return resolveVaultPathInput(root);
 }

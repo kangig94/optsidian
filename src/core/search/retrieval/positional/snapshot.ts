@@ -111,15 +111,23 @@ export function createPositionalBm25StatsLookup(globalStats: PositionalBm25Globa
     const key = bm25CorpusStatsKey(entry.channel, entry.fieldId);
     if (!corpusByKey.has(key)) corpusByKey.set(key, entry);
   }
-  const documentFrequencyByKey = new Map<string, number>();
+  const frequencies = new Map<string, Map<string, number>>();
+  let previous: PositionalBm25GlobalStats['rows'][number] | undefined;
+  let terms: Map<string, number> | undefined;
   for (const row of globalStats.rows) {
-    const key = bm25DocumentFrequencyKey(row.channel, row.term, row.fieldId);
-    if (!documentFrequencyByKey.has(key)) documentFrequencyByKey.set(key, row.documentFrequency);
+    if (!terms || row.fieldId !== previous?.fieldId || row.channel !== previous.channel) {
+      const key = bm25CorpusStatsKey(row.channel, row.fieldId);
+      terms = frequencies.get(key) ?? new Map<string, number>();
+      frequencies.set(key, terms);
+      previous = row;
+    }
+    const term = row.term.normalize('NFC').trim();
+    if (!terms.has(term)) terms.set(term, row.documentFrequency);
   }
   const lookup: PositionalBm25StatsLookup = {
     corpusStats: (channel, fieldId) => corpusByKey.get(bm25CorpusStatsKey(channel, fieldId)),
     documentFrequency: (channel, term, fieldId) =>
-      documentFrequencyByKey.get(bm25DocumentFrequencyKey(channel, term, fieldId)) ?? 0,
+      frequencies.get(bm25CorpusStatsKey(channel, fieldId))?.get(term.normalize('NFC').trim()) ?? 0,
   };
   statsLookups.set(globalStats, lookup);
   return lookup;
@@ -220,8 +228,4 @@ function searchFieldLengthIndex(channel: SearchTokenChannel, fieldId: number): n
   if (fieldId < 0 || fieldId >= SEARCH_FIELD_LENGTH_STRIDE) return -1;
   const channelIndex = SEARCH_FIELD_LENGTH_CHANNEL_INDEX[channel];
   return channelIndex === undefined ? -1 : channelIndex * SEARCH_FIELD_LENGTH_STRIDE + fieldId;
-}
-
-function bm25DocumentFrequencyKey(channel: SearchTokenChannel, term: string, fieldId: number): string {
-  return `${channel}\u0000${fieldId}\u0000${term.normalize('NFC').trim()}`;
 }

@@ -30,6 +30,7 @@ export async function maybeCheckForUpdateNotice(
     env?: NodeJS.ProcessEnv;
     now?: Date;
     currentVersion?: string;
+    cacheOnly?: boolean;
     diagnostic?: (message: string) => void;
   } = {},
 ): Promise<UpdateNotice | undefined> {
@@ -42,7 +43,7 @@ export async function maybeCheckForUpdateNotice(
   let noticeState: UpdateNoticeState | undefined = state;
   let shouldSaveState = false;
 
-  if (isUpdateNoticeFetchDue(state, now, updateNoticeIntervalMs(env))) {
+  if (!options.cacheOnly && isUpdateNoticeFetchDue(state, now, updateNoticeIntervalMs(env))) {
     try {
       const target = await fetchRelease({ env, timeoutMs: updateNoticeTimeoutMs(env) });
       const lastNotifiedAt = state?.targetVersion === target.version ? state.lastNotifiedAt : undefined;

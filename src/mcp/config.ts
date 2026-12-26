@@ -54,8 +54,8 @@ Usage:
   optsidian-mcp unregister                          Remove it from them and stop the background daemon
 
 Vault resolution:
-  --vault-path <path>   Fixed vault root for all mutation tool calls
-  OPTSIDIAN_VAULT_PATH Fixed vault root for all mutation tool calls
+  --vault-path <path>   Default root for in-process vault tools
+  OPTSIDIAN_VAULT_PATH Default root for in-process vault tools
   OPTSIDIAN_OBSIDIAN_BIN Override native obsidian binary path
 
 Tools:

@@ -7,9 +7,10 @@ import type { SearchCoverageBudget, SearchCoverageMode, SearchRetrievalMode } fr
 
 const SEARCH_FIELDS = ['title', 'aliases', 'tags', 'headings', 'path', 'body'] as const;
 
-export async function runSearch(args: ParsedArgs, vaultRoot: string): Promise<void> {
-  const result = await createSearchDaemonClient().search(searchRequestFromArgs(args, vaultRoot));
-  process.stdout.write(renderSearch(result, parseFormat(getValue(args, 'format'))));
+export async function runSearch(args: ParsedArgs, vaultRoot: string | Promise<string>): Promise<string> {
+  const [vault, client] = await Promise.all([vaultRoot, Promise.resolve().then(() => createSearchDaemonClient())]);
+  const result = await client.search(searchRequestFromArgs(args, vault));
+  return renderSearch(result, parseFormat(getValue(args, 'format')));
 }
 
 export function searchRequestFromArgs(args: ParsedArgs, vaultRoot: string): SearchRequestPayload {
